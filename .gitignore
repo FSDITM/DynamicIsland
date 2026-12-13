@@ -5,3 +5,6 @@ dist/
 *.user
 *.log
 .vs/
+/target/
+/native/*/target/
+/native/*/Cargo.lock
