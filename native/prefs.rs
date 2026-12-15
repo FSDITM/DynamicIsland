@@ -34,7 +34,7 @@ fn choices(k: &str) -> &'static [(&'static str, &'static str)] {
         "tabStyle" => &[("Icons", "Значки"), ("Emoji", "Эмодзи")],
         "islandStyle" => &[
             ("Classic", "Классический"),
-            ("Liquid", "Жидкая челка"),
+            ("Liquid", "Чёлка"),
         ],
         "pillMusic" => &[
             ("Normal", "Обычная"),

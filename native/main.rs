@@ -12,7 +12,6 @@ use di_capture::Capture;
 use di_services::{Card, Services, State};
 use di_tools::{Event, Tools};
 use gpu::{Gpu, Rect};
-use liquid::Liquid;
 use motion::{Mode, Motion};
 use platform::*;
 use prefs::Prefs;
@@ -120,7 +119,6 @@ struct App {
     collapsed: Option<Instant>,
     /// Повтор пересоздания графики после сбоя.
     retry: Instant,
-    liquid: Liquid,
     /// Автоскрытие: курсор упёрся в край с этого момента.
     edge_since: Option<Instant>,
     edge_open: bool,
@@ -190,7 +188,6 @@ impl App {
             press: None,
             collapsed: None,
             retry: Instant::now(),
-            liquid: Liquid::default(),
             edge_since: None,
             edge_open: false,
             edge_seen: Instant::now(),
@@ -204,18 +201,6 @@ impl App {
     /// Вид «жидкая челка»: растёт из верхнего края экрана.
     fn notch_style(&self) -> bool {
         self.cfg.str("islandStyle") == "Liquid" && !self.stage.bottom
-    }
-    /// Размер пилюли в покое: под музыку она шире, а мини-плеер ещё и выше.
-    fn rest_size(&self) -> (f32, f32) {
-        let (w, h) = (self.cfg.n("restWidth"), self.cfg.n("restHeight"));
-        if !self.state.playing || self.state.title.is_empty() {
-            return (w, h);
-        }
-        match self.cfg.str("pillMusic") {
-            "Wide" => (w.max(340.), h),
-            "Mini" => (w.max(400.), h.max(46.)),
-            _ => (w, h),
-        }
     }
     fn toast(&mut self, title: String) {
         self.enqueue(
@@ -249,7 +234,6 @@ impl App {
         if self.view.card.is_none() && !self.hidden && !self.watch.full {
             if let Some((card, alarm)) = self.queue.pop_front() {
                 self.until = now + D::from_secs_f32(card.seconds.clamp(1., 60.));
-                self.liquid.kick();
                 self.view.card = Some(card);
                 self.view.alarm = alarm;
                 self.dirty = true
@@ -614,7 +598,7 @@ impl App {
                 } else {
                     let next = if cfg.str("islandStyle") == "Liquid" { "Classic" } else { "Liquid" };
                     cfg["islandStyle"] = json!(next);
-                    self.toast(if next == "Liquid" { "Вид: жидкий" } else { "Вид: классический" }.into());
+                    self.toast(if next == "Liquid" { "Вид: чёлка" } else { "Вид: классический" }.into());
                 }
                 self.change(cfg)?
             }
@@ -766,6 +750,7 @@ impl App {
     }
     fn run(&mut self) -> Res<()> {
         let born = Instant::now();
+        let mut hover_test = preview::HoverTest::requested();
         let mut last = born;
         let mut next = born;
         let mut tick = born;
@@ -864,8 +849,19 @@ impl App {
             let mouse = self.stage.cursor();
             let collapsed_now = matches!(self.mode, Mode::Rest | Mode::Notch | Mode::Hidden);
             let pass = self.cfg.on("passThrough") && collapsed_now;
-            let inside =
-                self.stage.zone(self.rect).contains(mouse.0, mouse.1) && !pass;
+            let zone = self.stage.zone(self.rect);
+            let probe = if let Some(test) = &mut hover_test {
+                let elapsed = now.duration_since(born);
+                if let Some(point) = test.pointer(elapsed, self.rect) {
+                    point
+                } else {
+                    hover_test = None;
+                    mouse
+                }
+            } else {
+                mouse
+            };
+            let inside = zone.contains(probe.0, probe.1) && !pass;
             let auto = self.cfg.on("autoHide");
             if auto {
                 let edge = at_edge(mouse, self.rect, self.stage.height as f32 / self.stage.scale, self.stage.bottom);
@@ -891,8 +887,6 @@ impl App {
                 self.hover = None
             }
             if mouse != previous {
-                self.dirty |= self.notch_style() && !matches!(self.mode, Mode::Hidden|Mode::Notch)
-                    && (Liquid::near(self.rect,mouse)||Liquid::near(self.rect,previous));
                 if let Some((b, s)) = &self.slide {
                     let value = ((mouse.0 - b.0) / b.2).clamp(0., 1.);
                     if s == "seek" {
@@ -972,7 +966,6 @@ impl App {
                     || self.cfg.on("animateEqualizer") && self.cfg.on("showEqualizer")
                     || lyrics);
             let scrolling = lyrics && self.view.scrolling;
-            let idle = idle_seconds();
             if self.gpu.is_none() && now >= self.retry {
                 self.retry = now + D::from_secs(2);
                 let cfg = self.cfg.clone();
@@ -986,25 +979,17 @@ impl App {
                 } else {
                     1. / 60.
                 };
-                let ([w, h, y, fade], moving) = self.motion.step(&self.cfg, mode, dt, self.rest_size(), self.notch_style());
+                let ([w, h, y, fade], moving) = self.motion.step(&self.cfg, mode, dt, motion::rest_size(&self.cfg, &self.state), self.notch_style());
                 self.rect = self.stage.rect(w, h, y);
                 active = moving;
                 last = now;
                 let rad = self.cfg.n("cornerRadius").min(h / 2.).min(w / 2.);
                 let visible = mode != Mode::Hidden && fade > 0.01;
-                let liquid = visible
-                    && self.notch_style()
-                    && matches!(mode, Mode::Rest | Mode::Player | Mode::Panel | Mode::Card)
-                    && h >= 20.;
-                let outline = liquid.then(|| {
-                    let music = self.state.playing && matches!(mode, Mode::Rest | Mode::Player);
-                    self.liquid.step(dt, self.rect, mouse, music, idle, born.elapsed().as_secs_f32());
-                    self.liquid.outline(self.rect, rad)
-                });
-                active |= liquid && self.liquid.moving;
+                let outline = (visible && self.notch_style())
+                    .then(|| liquid::outline(self.rect, rad));
                 let click_through = self.cfg.on("passThrough") && matches!(mode, Mode::Rest | Mode::Notch);
                 let shaped = match &outline {
-                    Some((shape, _)) if !click_through => self.window.shape_poly(shape, self.stage.scale),
+                    Some(shape) if !click_through => self.window.shape_poly(shape, self.stage.scale),
                     _ => self.window.shape(
                         if visible && !click_through { self.rect } else { Rect::default() },
                         rad,
@@ -1016,7 +1001,7 @@ impl App {
                 }
                 if visible {
                     let data = Data {
-                        shape: outline.as_ref().map(|o| o.0.as_slice()),
+                        shape: outline.as_deref(),
                         cfg: &self.cfg,
                         media: &self.state,
                         clips: self.capture.clips(),
@@ -1041,6 +1026,9 @@ impl App {
                     if failed {
                         // Графика пересоздастся на следующих кругах, приложение живёт.
                         self.gpu = None;
+                    }
+                    if let Some(test) = &mut hover_test {
+                        test.frame(now.duration_since(born), mode, self.rect, !failed && self.gpu.is_some());
                     }
                     count += 1
                 }

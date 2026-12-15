@@ -1,4 +1,4 @@
-//! Кадры в памяти на искусственных данных. Нет окон, доступа к экрану, профилю или буферу.
+//! Предпросмотр на искусственных данных и проверка раскрытия окна.
 use super::*;
 use windows::Win32::{
     Graphics::{
@@ -67,7 +67,12 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
     media.bluetooth = Some(true);
     media.wifi = Some(true);
     media.dark = true;
-    let mut liquid = crate::liquid::Liquid::default();
+    let transition = std::env::var_os("DI_MOTION").is_some();
+    if transition {
+        cfg["restWidth"] = json!(185);
+        cfg["animationSpeed"] = json!(0.4);
+    }
+    let mut motion = Motion::start(&cfg);
     let data = Data {
         cfg: &cfg,
         media: &media,
@@ -76,7 +81,7 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
         colors: &["#1288FF".into()],
         shape: None,
     };
-    for (i, name) in [
+    let names = [
         "player",
         "clipboard",
         "shelf",
@@ -87,10 +92,12 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
         "tools",
         "rest",
         "notch",
-    ]
-    .iter()
-    .enumerate()
-    {
+    ];
+    let mut animated = View::default();
+    let count = if transition { 90 } else { names.len() };
+    for frame in 0..count {
+        let i = if transition { 0 } else { frame };
+        let name = if transition { format!("frame-{frame:02}") } else { names[i].into() };
         let (mode, w, h) = match i {
             0 => (Mode::Player, 450, 132),
             8 => match std::env::var("DI_PILL").as_deref() {
@@ -120,7 +127,14 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
             ..Default::default()
         };
         let liquid_style = std::env::var("DI_STYLE").as_deref() == Ok("Liquid");
-        let (width, height) = ((w + 60) * 2, (h + 20) * 2);
+        let (mode, w, h, view, width, height) = if transition {
+            let mode = if (1..46).contains(&frame) { Mode::Player } else { Mode::Rest };
+            let rest = motion::rest_size(&cfg, &media);
+            let ([w, h, _, _], _) = motion.step(&cfg, mode, 1. / 60., rest, liquid_style);
+            (mode, w, h, &mut animated, 1020, 304)
+        } else {
+            (mode, w as f32, h as f32, &mut view, (w + 60) * 2, (h + 20) * 2)
+        };
         let bm = wic
             .CreateBitmap(
                 width,
@@ -151,21 +165,16 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
             b: 0.16,
             a: 1.,
         }));
-        let rect = Rect(30., if liquid_style { 0. } else { 10. }, w as f32, h as f32);
-        let outline = (cfg.str("islandStyle") == "Liquid" && i != 9).then(|| {
-            for step in 0..120 {
-                liquid.step(1. / 60., rect, (w as f32 * 0.7, h as f32 + 25.), media.playing, 0., step as f32 / 60.);
-            }
-            liquid.outline(rect, 30f32.min(h as f32 / 2.))
-        });
+        let rect = Rect(width as f32 / 4. - w / 2., if liquid_style { 0. } else { 10. }, w, h);
+        let outline = liquid_style.then(|| liquid::outline(rect, cfg.n("cornerRadius")));
         let data = Data {
-            shape: outline.as_ref().map(|o| o.0.as_slice()),
+            shape: outline.as_deref(),
             ..data
         };
         view.draw(
             &mut c,
             rect,
-            30f32.min(h as f32 / 2.),
+            cfg.n("cornerRadius").min(h / 2.),
             mode,
             1.,
             &data,
@@ -189,4 +198,41 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
         .map_err(err)?;
     }
     Ok(())
+}
+
+/// Одноразовый прогон в живом окне. Подменяет только точку проверки наведения.
+/// Не двигает мышь, не создаёт ввода, не сохраняет содержимое окна.
+pub struct HoverTest {
+    frames: Vec<(u128, Mode, Rect, bool)>,
+}
+impl HoverTest {
+    pub fn requested() -> Option<Self> {
+        (std::env::var("DI_HOVER_TEST").as_deref() == Ok("1")).then(|| Self {
+            frames: Vec::with_capacity(600),
+        })
+    }
+
+    pub fn pointer(&self, elapsed: D, r: Rect) -> Option<(f32, f32)> {
+        match elapsed.as_millis() {
+            0..=999 | 2300..=3299 | 4600..=5599 | 6900..=7999 => Some((-1e4, -1e4)),
+            1000..=6899 => Some((r.0 + r.2 / 2., r.1 + r.3 / 2.)),
+            _ => None,
+        }
+    }
+
+    pub fn frame(&mut self, elapsed: D, mode: Mode, r: Rect, ok: bool) {
+        self.frames.push((elapsed.as_micros(), mode, r, ok));
+    }
+}
+
+impl Drop for HoverTest {
+    fn drop(&mut self) {
+        let path = format!("hover-{}.csv", std::process::id());
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+            let _ = writeln!(f, "us,mode,width,height,present");
+            for (us, mode, r, ok) in &self.frames {
+                let _ = writeln!(f, "{us},{mode:?},{:.2},{:.2},{ok}", r.2, r.3);
+            }
+        }
+    }
 }

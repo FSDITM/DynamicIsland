@@ -30,9 +30,10 @@ pub struct View {
     pub scrub: Option<f32>,
     /// Строка песни не помещается и едет: только тогда нужны кадры в такт экрану.
     pub scrolling: bool,
+    pub last_expanded: Option<Mode>,
 }
 pub struct Data<'a> {
-    /// Жидкий контур острова и его нижняя кромка (стиль «Жидкий»).
+    /// Общий контур чёлки для заливки и региона окна.
     pub shape: Option<&'a [(f32, f32)]>,
     pub cfg: &'a Value,
     pub media: &'a State,
@@ -65,6 +66,15 @@ const DAYS: [&str; 7] = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 const MONTHS: [&str; 12] = [
     "янв.", "февр.", "мар.", "апр.", "мая", "июн.", "июл.", "авг.", "сент.", "окт.", "нояб.", "дек.",
 ];
+
+fn centered(r: R, (w, h): (f32, f32)) -> R {
+    R(r.0 + (r.2 - w) / 2., r.1 + (r.3 - h) / 2., w, h)
+}
+
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
 
 fn time(t: f32) -> String {
     let t = t as u32;
@@ -122,6 +132,33 @@ impl Paint<'_> {
     }
     fn outline(&self, r: R, rad: f32, color: u32) {
         self.c.round(self.rect(r), rad, color, 1.)
+    }
+    fn battery(&mut self, right: f32, cy: f32, available: f32, percent: u8, charging: bool) -> f32 {
+        let label = format!("{percent}%");
+        let text_width = self.c.measure(&label, 12., false);
+        let level = match (charging, percent) {
+            (true, _) => GREEN,
+            (_, 0..=20) => RED,
+            _ => self.fg,
+        };
+        let icon = available >= text_width + 29.;
+        if !icon && available < text_width {
+            return right;
+        }
+        let text_right = if icon { right - 29. } else { right };
+        self.text(&label, text_right, cy + 4.3, 12., false, RIGHT,
+            if icon { self.fg } else { level });
+        if icon {
+            let x = (right - 23.).round();
+            let y = cy - 5.5;
+            self.outline(R(x + 0.5, y + 0.5, 20., 10.), 3., self.muted);
+            self.fill(R(x + 22., cy - 2., 1.5, 4.), 0.75, self.muted);
+            if percent > 0 {
+                let w = (17. * percent.min(100) as f32 / 100.).max(1.);
+                self.fill(R(x + 2., cy - 3.5, w, 7.), 1.6f32.min(w / 2.), level);
+            }
+        }
+        text_right - text_width - 12.
     }
     fn dot(&self, cx: f32, cy: f32, radius: f32, color: u32) {
         self.fill(R(cx - radius, cy - radius, radius * 2., radius * 2.), radius, color)
@@ -387,6 +424,74 @@ impl View {
         if light && d.shape.is_none() {
             c.round(r, rad, line, 1.);
         }
+        let mut layout = mode;
+        let mut bounds = r;
+        if matches!(mode, Mode::Player | Mode::Panel | Mode::Card) {
+            self.last_expanded = Some(mode);
+        } else if mode != Mode::Rest {
+            self.last_expanded = None;
+        }
+        if let Some(expanded) = self.last_expanded {
+            let rest = crate::motion::rest_size(cfg, m);
+            let target = expanded.size(cfg, rest);
+            let range = target.1 - rest.1;
+            let progress = if range.abs() >= 1. {
+                ((r.3 - rest.1) / range).clamp(0., 1.)
+            } else if mode == Mode::Rest { 0. } else { 1. };
+            if mode == Mode::Rest && progress <= 0. {
+                self.last_expanded = None;
+            } else if progress < 0.42 {
+                layout = Mode::Rest;
+                bounds = centered(r, rest);
+                c.alpha *= smooth(1. - progress / 0.42);
+            } else {
+                if expanded == Mode::Card && self.card.is_none() {
+                    return;
+                }
+                layout = expanded;
+                bounds = centered(r, target);
+                c.alpha *= smooth((progress - 0.42) / 0.46);
+            }
+        }
+        if c.alpha < 0.01 {
+            return;
+        }
+
+        // Единый масштаб для текста, картинок и попадания по кнопкам.
+        let scale = (r.2 / bounds.2).min(r.3 / bounds.3).min(1.);
+        let cx = r.0 + r.2 / 2.;
+        let cy = r.1 + r.3 / 2.;
+        let mut pointer = mouse;
+        if scale < 1. {
+            let center = windows_numerics::Vector2 { X: cx, Y: cy };
+            let transform = windows_numerics::Matrix3x2::scale_around(scale, scale, center);
+            unsafe { c.rt.SetTransform(&transform) };
+            pointer = (cx + (mouse.0 - cx) / scale, cy + (mouse.1 - cy) / scale);
+        }
+        self.content(c, bounds, layout, d, pointer, phase, (fg, muted, surface, hover, line, accent, light));
+        if scale < 1. {
+            unsafe { c.rt.SetTransform(&windows_numerics::Matrix3x2::identity()) };
+            for (hit, _) in &mut self.hits {
+                hit.0 = cx + (hit.0 - cx) * scale;
+                hit.1 = cy + (hit.1 - cy) * scale;
+                hit.2 *= scale;
+                hit.3 *= scale;
+            }
+        }
+    }
+
+    fn content(
+        &mut self,
+        c: &mut Canvas,
+        r: R,
+        mode: Mode,
+        d: &Data,
+        mouse: (f32, f32),
+        phase: f32,
+        (fg, muted, surface, hover, line, accent, light): (u32, u32, u32, u32, u32, u32, bool),
+    ) {
+        let cfg = d.cfg;
+        let m = d.media;
         let mut p = Paint {
             c,
             x: r.0,
@@ -482,7 +587,7 @@ impl View {
             }
             return;
         }
-        if mode == Mode::Rest || h < 73. {
+        if mode == Mode::Rest {
             let base = h / 2. + 5.;
             let mut left = 16.;
             if !clock.is_empty() {
@@ -534,20 +639,7 @@ impl View {
                 }
                 x = start - 12.;
             } else if let Some(percent) = battery {
-                let color = if m.charging { accent } else { muted };
-                let label = format!("{percent}%");
-                let tw = p.c.measure(&label, 12., false);
-                p.text(&label, x, base, 12., false, RIGHT, color);
-                let gx = x - tw - 6. - 16.;
-                let gy = h/2. - 1.5;
-                p.outline(R(gx-1.5,gy-3.,17.,9.),2.5,color); p.fill(R(gx+17.,gy-0.5,1.5,4.),0.75,color);
-                let level = if !m.charging && percent <= 20 { RED } else { color };
-                p.fill(
-                    R(gx, gy-1.5, 14. * (percent as f32 / 100.).clamp(0.04, 1.), 3.),
-                    1.5,
-                    level,
-                );
-                x = gx - 12.;
+                x = p.battery(x, h / 2., x - left, percent, m.charging);
             } else if !date.is_empty() && chip.is_empty() || !load.is_empty() && chip.is_empty() {
                 let text = if load.is_empty() { &date } else { &load };
                 p.text(text, x, base, 12., false, RIGHT, muted);

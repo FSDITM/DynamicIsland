@@ -52,23 +52,6 @@ pub const MENU: [(&str, &str); 11] = [
     ("Выйти", "quit"),
 ];
 
-/// Сколько секунд за компьютером никто не работал.
-pub fn idle_seconds() -> f32 {
-    unsafe {
-        let mut info = LASTINPUTINFO {
-            cbSize: size_of::<LASTINPUTINFO>() as u32,
-            dwTime: 0,
-        };
-        if GetLastInputInfo(&mut info).as_bool() {
-            windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(info.dwTime)
-                as f32
-                / 1000.
-        } else {
-            0.
-        }
-    }
-}
-
 pub struct Instance(HANDLE);
 impl Instance {
     pub fn take() -> Result<Option<Self>> {
