@@ -30,18 +30,10 @@ pub struct View {
     pub scrub: Option<f32>,
     /// Строка песни не помещается и едет: только тогда нужны кадры в такт экрану.
     pub scrolling: bool,
-    pub eyes: Option<Eyes>,
-}
-pub struct Eyes {
-    pub dx: f32,
-    pub dy: f32,
-    pub blink: f32,
-    pub asleep: bool,
 }
 pub struct Data<'a> {
     /// Жидкий контур острова и его нижняя кромка (стиль «Жидкий»).
     pub shape: Option<&'a [(f32, f32)]>,
-    pub edge: Option<&'a [(f32, f32)]>,
     pub cfg: &'a Value,
     pub media: &'a State,
     pub clips: &'a [Clip],
@@ -149,10 +141,10 @@ impl Paint<'_> {
                 0xfff4f1ea
             }
         } else {
-            if hover {
-                self.fill(r, 6., if danger { 0x22ff453a } else { self.surface });
-            }
-            self.outline(r, 6., if danger { alpha(RED, 90) } else { self.line });
+            self.fill(r, 8., match (danger,hover) {
+                (true,true)=>0x33ff453a,(true,false)=>0x16ff453a,
+                (_,true)=>self.hover,_=>self.surface
+            });
             if danger {
                 RED
             } else {
@@ -180,10 +172,10 @@ impl Paint<'_> {
         } else {
             self.muted
         };
-        self.glyph(g, r.0 + r.2 / 2., r.1 + r.3 / 2., r.2.min(r.3) * 0.5, color);
-        if active {
-            self.fill(R(r.0 + r.2 / 2. - 7., r.1 + r.3 - 1.5, 14., 2.), 1., self.accent)
+        if active || hover {
+            self.fill(r,9.,if active {alpha(self.accent,36)} else {self.surface});
         }
+        self.glyph(g, r.0+r.2/2., r.1+r.3/2., r.2.min(r.3)*0.52,color);
         self.hit(r, id)
     }
     /// Строка списка: подсветка под курсором и линия снизу.
@@ -359,10 +351,10 @@ impl View {
             (
                 0xfff0ede6,
                 cfg.color("backgroundColor"),
-                0xff8e8a82,
-                0x0efffaf0,
-                0x1efffaf0,
-                0x22fffaf0,
+                0xffa19fa7,
+                0x15ffffff,
+                0x25ffffff,
+                0x1fffffff,
             )
         };
         let mut accent = if !cfg.on("accentFromArt") {
@@ -392,9 +384,7 @@ impl View {
             Some(shape) => c.poly(shape, bg),
             None => c.round(r, rad, bg, 0.),
         }
-        if let Some(edge) = d.edge {
-            c.polyline(edge, 1.8, alpha(accent, 210));
-        } else if light {
+        if light && d.shape.is_none() {
             c.round(r, rad, line, 1.);
         }
         let mut p = Paint {
@@ -485,7 +475,7 @@ impl View {
                     }
                 }
             }
-            if m.duration > 0. {
+            if m.duration > 0. && d.shape.is_none() {
                 let frac = (m.position() / m.duration).clamp(0., 1.);
                 p.fill(R(14., h - 5., w - 28., 2.), 1., hover);
                 p.fill(R(14., h - 5., (w - 28.) * frac, 2.), 1., accent);
@@ -495,23 +485,6 @@ impl View {
         if mode == Mode::Rest || h < 73. {
             let base = h / 2. + 5.;
             let mut left = 16.;
-            if let (Some(e), true) = (self.eyes.as_ref(), h >= 24.) {
-                for k in 0..2 {
-                    let cx = 25. + k as f32 * 21.;
-                    let cy = h / 2.;
-                    if e.asleep {
-                        p.fill(R(cx - 7., cy - 0.75, 14., 2.5), 1.2, muted)
-                    } else {
-                        let open = 1. - e.blink;
-                        let eh = (15. * open).max(2.);
-                        p.fill(R(cx - 7.5, cy - eh / 2., 15., eh), (eh / 2.).min(7.5), fg);
-                        if open > 0.4 {
-                            p.dot(cx + e.dx * 3.2, cy + e.dy * 3.2, 3.4, 0xff0d0d0f)
-                        }
-                    }
-                }
-                left = 58.;
-            }
             if !clock.is_empty() {
                 p.text(&clock, left, base, 15., true, LEFT, fg);
                 left += p.c.measure(&clock, 15., true) + 12.;
@@ -562,15 +535,15 @@ impl View {
                 x = start - 12.;
             } else if let Some(percent) = battery {
                 let color = if m.charging { accent } else { muted };
-                let label = percent.to_string();
+                let label = format!("{percent}%");
                 let tw = p.c.measure(&label, 12., false);
                 p.text(&label, x, base, 12., false, RIGHT, color);
                 let gx = x - tw - 6. - 16.;
-                let gy = base - 12. * 0.32 - 1.5;
-                p.fill(R(gx, gy, 16., 3.), 1.5, if light { 0x29000000 } else { 0x2effffff });
+                let gy = h/2. - 1.5;
+                p.outline(R(gx-1.5,gy-3.,17.,9.),2.5,color); p.fill(R(gx+17.,gy-0.5,1.5,4.),0.75,color);
                 let level = if !m.charging && percent <= 20 { RED } else { color };
                 p.fill(
-                    R(gx, gy, 16. * (percent as f32 / 100.).clamp(0.04, 1.), 3.),
+                    R(gx, gy-1.5, 14. * (percent as f32 / 100.).clamp(0.04, 1.), 3.),
                     1.5,
                     level,
                 );
@@ -730,10 +703,14 @@ impl View {
                 let count = d.clips.len();
                 let after = p.c.measure(title, 13., true) + 8.;
                 p.text(&count.to_string(), after, 14., 11., false, LEFT, muted);
-                p.button(R(w - 84., 0., 84., 22.), "Очистить", "clear", "", false, false);
-                if count == 0 {
-                    p.text("История пуста", 0., 58., 13., true, LEFT, fg);
-                    p.text("Скопированное появится в этом списке", 0., 78., 11.5, false, LEFT, muted);
+                if count==0 {
+                    let y=h*0.49;
+                    p.dot(w/2.,y-17.,23.,surface);
+                    p.glyph("",w/2.,y-17.,21.,fg);
+                    p.text("История пуста",w/2.,y+29.,14.,true,CENTER,fg);
+                    p.text("Скопируйте текст, картинку или файл",w/2.,y+49.,11.5,false,CENTER,muted);
+                }else{
+                    p.button(R(w - 84.,0.,84.,22.),"Очистить","clear","",false,false);
                 }
                 let rows = ((h - 30.) / 39.).floor() as usize;
                 self.scroll = self.scroll.min(count.saturating_sub(rows));
@@ -1204,7 +1181,9 @@ impl View {
                     let rec = self.recording.filter(|_| *op == 6);
                     let color = if rec.is_some() { RED } else { accent };
                     let glyph = if rec.is_some() { "\u{E71A}" } else { g };
-                    p.glyph(glyph, b.0 + 14., cy + 1., 16., color);
+                    let tone=if tint!=0{tint}else if light{0xff2866ad}else{[0xff75bbff,0xffffba67,0xff78d3c2,0xffff7879,0xffb5a2ff,0xff82c9ff][i]};
+                    p.fill(R(b.0+2.,cy-11.,22.,22.),7.,alpha(tone,31));
+                    p.glyph(glyph,b.0+13.,cy,13.,if rec.is_some(){color}else{tone});
                     let hint = match rec {
                         Some(t) => time(t.as_secs_f32()),
                         None => cfg.str(crate::platform::KEYS[*op]).to_string(),

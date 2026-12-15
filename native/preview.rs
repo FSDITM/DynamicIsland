@@ -36,7 +36,6 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
     }
     cfg["weatherCity"] = serde_json::json!("Москва");
     cfg["pillMusic"] = serde_json::json!(std::env::var("DI_PILL").unwrap_or("Normal".into()));
-    cfg["eyes"] = serde_json::json!(true);
     media.playing = std::env::var("DI_PILL").is_ok();
     media.cpu = 0.23;
     media.ram = 0.58;
@@ -76,7 +75,6 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
         shelf: &["Пример.txt".into()],
         colors: &["#1288FF".into()],
         shape: None,
-        edge: None,
     };
     for (i, name) in [
         "player",
@@ -156,16 +154,14 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
         let rect = Rect(30., if liquid_style { 0. } else { 10. }, w as f32, h as f32);
         let outline = (cfg.str("islandStyle") == "Liquid" && i != 9).then(|| {
             for step in 0..120 {
-                liquid.step(1. / 60., rect, (w as f32 * 0.7, h as f32 + 25.), true, 0., step as f32 / 60.);
+                liquid.step(1. / 60., rect, (w as f32 * 0.7, h as f32 + 25.), media.playing, 0., step as f32 / 60.);
             }
             liquid.outline(rect, 30f32.min(h as f32 / 2.))
         });
         let data = Data {
             shape: outline.as_ref().map(|o| o.0.as_slice()),
-            edge: outline.as_ref().map(|o| o.1.as_slice()),
             ..data
         };
-        view.eyes = (i == 8).then_some(crate::ui::Eyes { dx: 0.6, dy: 0.2, blink: 0., asleep: false });
         view.draw(
             &mut c,
             rect,

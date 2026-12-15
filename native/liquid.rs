@@ -28,7 +28,7 @@ impl Liquid {
     }
     pub fn kick(&mut self) {
         for i in 1..N - 1 {
-            self.vel[i] += 70. * (PI * i as f32 / (N - 1) as f32).sin()
+            self.vel[i] += 20. * (PI * i as f32 / (N - 1) as f32).sin()
         }
         self.moving = true
     }
@@ -46,14 +46,13 @@ impl Liquid {
             if near {
                 let pull = 1. - below.max(0.) / 90.;
                 let d = (x - cursor.0) / 46.;
-                goal += 11. * pull * (-d * d).exp()
+                goal += 3.5 * pull * (-d * d).exp()
             }
             if music {
-                // Слева низкие частоты, справа высокие: слева края выше и медленнее.
-                let pulse = 0.5 + 0.5 * (t * (3. + u * 9.) + i as f32 * 0.45).sin();
-                goal += (1.5 + 6.5 * (1. - 0.55 * u)) * pulse * pulse
+                let wave = (u*PI*2. - t*2.8).sin();
+                goal += 1.1 + wave*0.85;
             }
-            goal += 6. * sag * (PI * u).sin();
+            goal += 1.5 * sag * (PI * u).sin();
             if i == 0 || i == N - 1 {
                 goal = 0.
             }
@@ -90,11 +89,13 @@ impl Liquid {
         arc(&mut shape, x1 + ear, y0 + ear, ear, 270., 180.);
         arc(&mut shape, x1 - rad, y1 - rad, rad, 0., 90.);
         let mut edge = vec![];
-        let steps = 36;
+        let steps = 80;
         for k in 0..=steps {
             let x = (x1 - rad) + (x0 + rad - (x1 - rad)) * k as f32 / steps as f32;
             let u = (x - x0) / r.2;
-            edge.push((x, y1 + self.offset(u)))
+            // Нулевой наклон и смещение на стыках со скруглениями.
+            let weight = (PI * k as f32 / steps as f32).sin().powi(2);
+            edge.push((x, y1 + self.offset(u).clamp(-1.,5.) * weight))
         }
         shape.extend(edge.iter().copied());
         arc(&mut shape, x0 + rad, y1 - rad, rad, 90., 180.);
@@ -124,8 +125,10 @@ mod tests {
         for step in 0..600 {
             l.step(1. / 60., r, (200., 80.), true, 400., step as f32 / 60.);
             let (shape, edge) = l.outline(r, 30.);
+            assert_eq!(edge.first().unwrap().1,r.1+r.3);
+            assert_eq!(edge.last().unwrap().1,r.1+r.3);
             assert!(shape.iter().all(|p| p.0.is_finite() && p.1.is_finite()));
-            assert!(edge.iter().all(|p| p.1 >= r.1 + r.3 - 3.5 && p.1 <= r.1 + r.3 + 16.5));
+            assert!(edge.iter().all(|p| p.1 >= r.1 + r.3 - 3.5 && p.1 <= r.1 + r.3 + 5.01));
         }
         l.kick();
         for step in 0..1200 {

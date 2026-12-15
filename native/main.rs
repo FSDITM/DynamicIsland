@@ -24,7 +24,7 @@ use std::{
     time::{Duration as D, Instant},
 };
 use std::rc::{Rc, Weak};
-use ui::{Data, Eyes, View};
+use ui::{Data, View};
 use windows::{
     core::*,
     Win32::{
@@ -125,9 +125,6 @@ struct App {
     edge_since: Option<Instant>,
     edge_open: bool,
     edge_seen: Instant,
-    blink_next: Instant,
-    blink_at: Option<Instant>,
-    eye_key: (i32, i32, i32),
 }
 impl App {
     fn new() -> Res<Self> {
@@ -197,9 +194,6 @@ impl App {
             edge_since: None,
             edge_open: false,
             edge_seen: Instant::now(),
-            blink_next: Instant::now(),
-            blink_at: None,
-            eye_key: (0, 0, -1),
         };
         if !bad.is_empty() {
             app.toast(format!("Заняты клавиши: {}", bad.join(", ")))
@@ -979,47 +973,6 @@ impl App {
                     || lyrics);
             let scrolling = lyrics && self.view.scrolling;
             let idle = idle_seconds();
-            let pill_music = self.state.playing
-                && matches!(self.cfg.str("pillMusic"), "Wide" | "Mini")
-                && !self.state.title.is_empty();
-            let eyes_on = self.cfg.on("eyes") && mode == Mode::Rest && !pill_music;
-            if eyes_on {
-                if now >= self.blink_next {
-                    self.blink_at = Some(now);
-                    let jitter = (born.elapsed().subsec_nanos() / 1_000_000 % 3500) as u64;
-                    self.blink_next = now + D::from_millis(2500 + jitter)
-                }
-                let blink = self.blink_at.map_or(0., |t| {
-                    let e = now.duration_since(t).as_millis() as f32;
-                    if e > 180. {
-                        0.
-                    } else {
-                        1. - (e - 90.).abs() / 90.
-                    }
-                });
-                let (cx, cy) = (self.rect.0 + 30., self.rect.1 + self.rect.3 / 2.);
-                let (vx, vy) = (mouse.0 - cx, mouse.1 - cy);
-                let n = 120. + vx.abs() + vy.abs();
-                let asleep = idle > 120.;
-                let key = (
-                    (vx / n * 50.) as i32,
-                    (vy / n * 50.) as i32,
-                    (blink * 10.) as i32 + if asleep { 100 } else { 0 },
-                );
-                if key != self.eye_key {
-                    self.eye_key = key;
-                    self.view.eyes = Some(Eyes {
-                        dx: vx / n,
-                        dy: vy / n,
-                        blink,
-                        asleep,
-                    });
-                    self.dirty = true
-                }
-            } else if self.view.eyes.take().is_some() {
-                self.eye_key = (0, 0, -1);
-                self.dirty = true
-            }
             if self.gpu.is_none() && now >= self.retry {
                 self.retry = now + D::from_secs(2);
                 let cfg = self.cfg.clone();
@@ -1064,7 +1017,6 @@ impl App {
                 if visible {
                     let data = Data {
                         shape: outline.as_ref().map(|o| o.0.as_slice()),
-                        edge: outline.as_ref().map(|o| o.1.as_slice()),
                         cfg: &self.cfg,
                         media: &self.state,
                         clips: self.capture.clips(),
@@ -1103,7 +1055,7 @@ impl App {
             let deadline = if active || scrolling || music {
                 next
             } else {
-                let poll = if auto || eyes_on { 40 } else if inside { 32 } else { 330 };
+                let poll = if auto { 40 } else if inside { 32 } else { 330 };
                 tick.min(Instant::now() + D::from_millis(poll))
             };
             let wait = deadline
