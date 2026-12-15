@@ -134,13 +134,13 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
             ..Default::default()
         };
         let liquid_style = std::env::var("DI_STYLE").as_deref() == Ok("Liquid");
-        let (mode, w, h, view, width, height) = if transition {
+        let (mode, w, h, reveal, view, width, height) = if transition {
             let mode = if (1..46).contains(&frame) { Mode::Player } else { Mode::Rest };
             let rest = motion::rest_size(&cfg, &media);
-            let ([w, h, _, _], _) = motion.step(&cfg, mode, 1. / 60., rest, liquid_style);
-            (mode, w, h, &mut animated, 1020, 304)
+            let ([w, h, _, _, reveal], _) = motion.step(&cfg, mode, 1. / 60., rest, liquid_style);
+            (mode, w, h, reveal, &mut animated, 1020, 304)
         } else {
-            (mode, w as f32, h as f32, &mut view, (w + 60) * 2, (h + 20) * 2)
+            (mode, w as f32, h as f32, 1., &mut view, (w + 60) * 2, (h + 20) * 2)
         };
         let scale = if std::env::var_os("DI_NATIVE_SIZE").is_some() { 1 } else { 2 };
         let (width, height) = (width * scale / 2, height * scale / 2);
@@ -186,6 +186,7 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
             cfg.n("cornerRadius").min(h / 2.),
             mode,
             1.,
+            reveal,
             &data,
             (-1., -1.),
             0.,

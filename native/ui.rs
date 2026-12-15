@@ -31,6 +31,7 @@ pub struct View {
     /// Строка песни не помещается и едет: только тогда нужны кадры в такт экрану.
     pub scrolling: bool,
     pub last_expanded: Option<Mode>,
+    pub last_compact: Option<Mode>,
 }
 pub struct Data<'a> {
     /// Общий контур чёлки для заливки и региона окна.
@@ -76,6 +77,24 @@ fn smooth(t: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
+// Перекрытие короткое, но даже при медленном наведении нет пустого кадра.
+fn content_weights(reveal: f32) -> (f32, f32) {
+    let compact = 1. - smooth((reveal - 0.12) / 0.43);
+    let expanded = smooth((reveal - 0.22) / 0.43);
+    (compact, expanded)
+}
+
+#[test]
+fn transition_never_goes_blank() {
+    assert_eq!(content_weights(0.), (1., 0.));
+    assert_eq!(content_weights(1.), (0., 1.));
+    for n in 0..=100 {
+        let (small, large) = content_weights(n as f32 / 100.);
+        assert!(small + large > 0.65);
+        assert!(small.min(large) < 0.34);
+    }
+}
+
 fn time(t: f32) -> String {
     let t = t as u32;
     if t >= 3600 {
@@ -116,7 +135,13 @@ impl StatusRow {
         let slack = width - clock - label - chip - reserve;
         let inset = ((slack - gaps * 9.) / 2.).clamp(11., 16.);
         let gap = ((slack - 2. * inset) / gaps.max(1.)).clamp(6., 12.);
-        let chip_room = (width - 2. * inset - gaps * gap - clock - label - reserve).max(0.);
+        // Если при минимальных отступах строка помещается, не обрезаем её
+        // из-за погрешности вычитания дробных размеров текста.
+        let chip_room = if slack >= 22. + gaps * 6. {
+            chip
+        } else {
+            (width - 2. * inset - gaps * gap - clock - label - reserve).max(0.)
+        };
         Self { inset, gap, icon, chip_room }
     }
 }
@@ -131,6 +156,15 @@ mod status_tests {
             let row = StatusRow::layout(185., 44., 40., label);
             assert!(row.icon && row.chip_room >= 40.);
             assert!(row.gap >= 6. && row.inset >= 11.);
+        }
+    }
+
+    #[test]
+    fn fractional_advances_keep_the_entire_vpn_label() {
+        for digit in 0..100 {
+            let clock = 42. + digit as f32 * 0.03;
+            let row = StatusRow::layout(185., clock, 39.873, 24.927);
+            assert!(row.icon && row.chip_room >= 39.873);
         }
     }
 
@@ -413,6 +447,7 @@ impl View {
         rad: f32,
         mode: Mode,
         fade: f32,
+        reveal: f32,
         d: &Data,
         mouse: (f32, f32),
         phase: f32,
@@ -467,60 +502,79 @@ impl View {
         if light && d.shape.is_none() {
             c.round(r, rad, line, 1.);
         }
-        let mut layout = mode;
-        let mut bounds = r;
-        if matches!(mode, Mode::Player | Mode::Panel | Mode::Card) {
-            self.last_expanded = Some(mode);
-        } else if mode != Mode::Rest {
-            self.last_expanded = None;
-        }
-        if let Some(expanded) = self.last_expanded {
-            let rest = crate::motion::rest_size(cfg, m);
-            let target = expanded.size(cfg, rest);
-            let range = target.1 - rest.1;
-            let progress = if range.abs() >= 1. {
-                ((r.3 - rest.1) / range).clamp(0., 1.)
-            } else if mode == Mode::Rest { 0. } else { 1. };
-            if mode == Mode::Rest && progress <= 0. {
-                self.last_expanded = None;
-            } else if progress < 0.42 {
-                layout = Mode::Rest;
-                bounds = centered(r, rest);
-                c.alpha *= smooth(1. - progress / 0.42);
-            } else {
-                if expanded == Mode::Card && self.card.is_none() {
-                    return;
+        let palette = (fg, muted, surface, hover, line, accent, light);
+        let opacity = c.alpha;
+        match mode {
+            Mode::Rest | Mode::Notch => {
+                self.last_compact = Some(mode);
+                if reveal == 0. {
+                    self.last_expanded = None;
                 }
-                layout = expanded;
-                bounds = centered(r, target);
-                c.alpha *= smooth((progress - 0.42) / 0.46);
             }
+            Mode::Hidden => return,
+            _ => self.last_expanded = Some(mode),
         }
-        if c.alpha < 0.01 {
+        let Some(expanded) = self.last_expanded else {
+            self.content(c, r, mode, d, mouse, phase, palette, 1.);
             return;
-        }
-
-        // Единый масштаб для текста, картинок и попадания по кнопкам.
-        let scale = (r.2 / bounds.2).min(r.3 / bounds.3).min(1.);
-        let cx = r.0 + r.2 / 2.;
-        let cy = r.1 + r.3 / 2.;
-        let mut pointer = mouse;
-        if scale < 1. {
-            let center = windows_numerics::Vector2 { X: cx, Y: cy };
-            let transform = windows_numerics::Matrix3x2::scale_around(scale, scale, center);
-            unsafe { c.rt.SetTransform(&transform) };
-            pointer = (cx + (mouse.0 - cx) / scale, cy + (mouse.1 - cy) / scale);
-        }
-        self.content(c, bounds, layout, d, pointer, phase, (fg, muted, surface, hover, line, accent, light));
-        if scale < 1. {
-            unsafe { c.rt.SetTransform(&windows_numerics::Matrix3x2::identity()) };
-            for (hit, _) in &mut self.hits {
-                hit.0 = cx + (hit.0 - cx) * scale;
-                hit.1 = cy + (hit.1 - cy) * scale;
-                hit.2 *= scale;
-                hit.3 *= scale;
+        };
+        let compact = self.last_compact.unwrap_or(Mode::Rest);
+        let rest = crate::motion::rest_size(cfg, m);
+        let (small, large) = if expanded == Mode::Card && self.card.is_none() {
+            (1., 0.)
+        } else {
+            content_weights(reveal)
+        };
+        for (layout, weight) in [(compact, small), (expanded, large)] {
+            if weight < 0.005 {
+                continue;
+            }
+            let mut bounds = centered(r, layout.size(cfg, rest));
+            if layout == compact && bounds.3 < r.3 {
+                // Удерживаем часы на месте до появления вкладок.
+                bounds.1 = if cfg.str("anchor") == "Bottom" {
+                    r.1 + r.3 - bounds.3
+                } else {
+                    r.1
+                };
+            }
+            let center = windows_numerics::Vector2 {
+                X: bounds.0 + bounds.2 / 2.,
+                Y: bounds.1 + bounds.3 / 2.,
+            };
+            let fit = (r.2 / bounds.2).min(r.3 / bounds.3).min(1.);
+            // Компактная строка немного сжимается, плеер растёт вместе с окном.
+            let scale = if layout == compact { fit * (1. - 0.10 * (1. - weight)) } else { fit };
+            let interactive = layout == mode && weight >= 0.5;
+            let pointer = if interactive {
+                (center.X + (mouse.0 - center.X) / scale, center.Y + (mouse.1 - center.Y) / scale)
+            } else {
+                (-1e4, -1e4)
+            };
+            let first_hit = self.hits.len();
+            if scale < 1. {
+                let transform = windows_numerics::Matrix3x2::scale_around(scale, scale, center);
+                unsafe { c.rt.SetTransform(&transform) };
+            }
+            c.alpha = opacity * weight;
+            let tabs = smooth((reveal - 0.48) / 0.26);
+            self.content(c, bounds, layout, d, pointer, phase, palette, tabs);
+            if scale < 1. {
+                unsafe { c.rt.SetTransform(&windows_numerics::Matrix3x2::identity()) };
+            }
+            // Исчезающие элементы не должны принимать нажатия.
+            if !interactive {
+                self.hits.truncate(first_hit);
+            } else if scale < 1. {
+                for (hit, _) in &mut self.hits[first_hit..] {
+                    hit.0 = center.X + (hit.0 - center.X) * scale;
+                    hit.1 = center.Y + (hit.1 - center.Y) * scale;
+                    hit.2 *= scale;
+                    hit.3 *= scale;
+                }
             }
         }
+        c.alpha = opacity;
     }
 
     fn content(
@@ -532,6 +586,7 @@ impl View {
         mouse: (f32, f32),
         phase: f32,
         (fg, muted, surface, hover, line, accent, light): (u32, u32, u32, u32, u32, u32, bool),
+        tabs: f32,
     ) {
         let cfg = d.cfg;
         let m = d.media;
@@ -749,48 +804,57 @@ impl View {
 
         // ---------- Полоса вкладок ----------
         let tint = cfg.color("iconColor");
-        let emoji = cfg.str("tabStyle") == "Emoji";
-        let glyphs = [
-            "\u{E80F}", "\u{E77F}", "\u{E8B7}", "\u{E8D2}", "\u{E70B}", "\u{E713}", "\u{E753}", "\u{E7A8}",
-        ];
-        let tw = 28f32.min((w - 28.) / 8.);
-        for (i, g) in glyphs.iter().enumerate() {
-            let b = R(14. + tw * i as f32, 7., tw - 2., 26.);
-            let id = format!("tab{i}");
-            if emoji {
-                let active = i == self.tab;
-                if active {
-                    p.fill(b, 8., surface)
+        if tabs > 0.005 {
+            let first_tab = p.hits.len();
+            let opacity = p.c.alpha;
+            p.c.alpha *= tabs;
+            let emoji = cfg.str("tabStyle") == "Emoji";
+            let glyphs = [
+                "\u{E80F}", "\u{E77F}", "\u{E8B7}", "\u{E8D2}", "\u{E70B}", "\u{E713}", "\u{E753}", "\u{E7A8}",
+            ];
+            let tw = 28f32.min((w - 28.) / 8.);
+            for (i, g) in glyphs.iter().enumerate() {
+                let b = R(14. + tw * i as f32, 7., tw - 2., 26.);
+                let id = format!("tab{i}");
+                if emoji {
+                    let active = i == self.tab;
+                    if active {
+                        p.fill(b, 8., surface)
+                    }
+                    let icon = cfg.str("tabEmoji").split_whitespace().nth(i).unwrap_or(g);
+                    let a = if active || p.over(b) { 255 } else { 158 };
+                    let at = p.rect(b);
+                    p.c.text(at, icon, 15., 3, CENTER, alpha(fg, a));
+                    p.hit(b, &id)
+                } else {
+                    p.icon(b, g, &id, i == self.tab, tint)
                 }
-                let icon = cfg.str("tabEmoji").split_whitespace().nth(i).unwrap_or(g);
-                let a = if active || p.over(b) { 255 } else { 158 };
-                let at = p.rect(b);
-                p.c.text(at, icon, 15., 3, CENTER, alpha(fg, a));
-                p.hit(b, &id)
-            } else {
-                p.icon(b, g, &id, i == self.tab, tint)
             }
-        }
-        if w >= 420. {
-            let mut right = w - 16.;
-            if let Some(percent) = battery {
-                let label = format!("{percent}%");
-                let color = if m.charging { accent } else { muted };
-                p.text(&label, right, 25., 11.5, false, RIGHT, color);
-                right -= p.c.measure(&label, 11.5, false) + 10.;
-            }
-            let header = if cfg.on("showMetrics") {
-                self.stats.clone()
-            } else if !load.is_empty() {
-                format!("{load}  {clock}")
-            } else {
-                match (clock.is_empty(), date.is_empty()) {
-                    (false, false) => format!("{clock}  {date}"),
-                    (false, true) => clock.clone(),
-                    _ => date.clone(),
+            if w >= 420. {
+                let mut right = w - 16.;
+                if let Some(percent) = battery {
+                    let label = format!("{percent}%");
+                    let color = if m.charging { accent } else { muted };
+                    p.text(&label, right, 25., 11.5, false, RIGHT, color);
+                    right -= p.c.measure(&label, 11.5, false) + 10.;
                 }
-            };
-            p.text(&header, right, 25., 11.5, false, RIGHT, muted);
+                let header = if cfg.on("showMetrics") {
+                    self.stats.clone()
+                } else if !load.is_empty() {
+                    format!("{load}  {clock}")
+                } else {
+                    match (clock.is_empty(), date.is_empty()) {
+                        (false, false) => format!("{clock}  {date}"),
+                        (false, true) => clock.clone(),
+                        _ => date.clone(),
+                    }
+                };
+                p.text(&header, right, 25., 11.5, false, RIGHT, muted);
+            }
+            if tabs < 0.5 {
+                p.hits.truncate(first_tab);
+            }
+            p.c.alpha = opacity;
         }
 
         // ---------- Плеер ----------

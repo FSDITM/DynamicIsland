@@ -924,6 +924,7 @@ impl App {
             let hover = self.hover.is_some_and(|t| {
                 now.duration_since(t).as_millis() >= delay as u128
                     || matches!(self.mode, Mode::Panel | Mode::Player)
+                    || self.motion.closing()
             });
             let mode = if self.hidden || self.watch.full {
                 Mode::Hidden
@@ -979,7 +980,7 @@ impl App {
                 } else {
                     1. / 60.
                 };
-                let ([w, h, y, fade], moving) = self.motion.step(&self.cfg, mode, dt, motion::rest_size(&self.cfg, &self.state), self.notch_style());
+                let ([w, h, y, fade, reveal], moving) = self.motion.step(&self.cfg, mode, dt, motion::rest_size(&self.cfg, &self.state), self.notch_style());
                 self.rect = self.stage.rect(w, h, y);
                 active = moving;
                 last = now;
@@ -1016,6 +1017,7 @@ impl App {
                                 rad,
                                 mode,
                                 fade,
+                                reveal,
                                 &data,
                                 mouse,
                                 born.elapsed().as_secs_f32(),

@@ -2,7 +2,9 @@
 use crate::gpu::Rect;
 
 pub fn outline(r: Rect, radius: f32) -> Vec<(f32, f32)> {
-    let radius = radius.min(r.3 * 0.43).min(r.2 * 0.5).max(0.);
+    // Скругление постепенно приближается к заданному радиусу без резкого излома.
+    let limit = radius.min(r.2 * 0.5).max(0.);
+    let radius = limit * (0.48 * r.3 / limit.max(0.01)).tanh();
     let shoulder = (r.3 * 0.26).min(11.);
     let (left, top, right, bottom) = (r.0, r.1, r.0 + r.2, r.1 + r.3);
     let mut shape = Vec::with_capacity(52);
