@@ -97,6 +97,11 @@ pub fn suggest(s: &str) -> bool {
     re!(r"^(?:напомни\w*|напоминание|remind|через|in\s+\d+|завтра|послезавтра|сегодня|tomorrow)\b|\b(?:кажд(?:ый|ую|ое|ые)|every|ежедневно|daily|по будням)\b").is_match(s)
 }
 
+/// Запрос начинается со слова-команды: только тогда вместо поиска показываем подсказку.
+pub fn explicit(s: &str) -> bool {
+    re!(r"^(?:напомни\w*|напоминание|remind)\b").is_match(s)
+}
+
 pub fn parse(input: &str, now: NaiveDateTime) -> Option<Entry> {
     if input.len() > 4096 {
         return None;
@@ -174,7 +179,17 @@ pub fn parse(input: &str, now: NaiveDateTime) -> Option<Entry> {
             })
             .collect()
         });
-        for (i, re) in DAYS.iter().enumerate() {
+        // «Завтра», «сегодня» и «через» важнее дня недели без «каждый»/«по».
+        let every = DAYS
+            .iter()
+            .any(|re| re.captures(&s).is_some_and(|c| c.get(1).is_some()));
+        let dated = !every
+            && (rel.is_some()
+                || re!(
+                    r"\b(?:послезавтра|day\s+after\s+tomorrow|завтра|tomorrow|сегодня|today)\b"
+                )
+                .is_match(&s));
+        for (i, re) in DAYS.iter().enumerate().filter(|_| !dated) {
             if let Some(c) = re.captures(&s) {
                 if c.get(1).is_some() {
                     repeat = 2;

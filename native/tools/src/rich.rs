@@ -8,10 +8,7 @@ use windows::{
     Win32::{
         Foundation::*,
         UI::{
-            Controls::{
-                RichEdit::*, EM_LINEFROMCHAR, EM_LINEINDEX, EM_REPLACESEL, EM_SCROLLCARET,
-                EM_SETSEL,
-            },
+            Controls::{RichEdit::*, EM_REPLACESEL, EM_SCROLLCARET, EM_SETSEL},
             WindowsAndMessaging::*,
         },
     },
@@ -74,7 +71,7 @@ pub fn save(h: HWND, doc: &mut Document) -> Result<(), String> {
     doc.rtf = STANDARD.encode(bytes);
     Ok(())
 }
-fn text(h: HWND) -> Result<String, String> {
+pub(crate) fn text(h: HWND) -> Result<String, String> {
     let mut query = GETTEXTLENGTHEX {
         flags: GTL_NUMCHARS | GTL_PRECISE,
         codepage: 1200,
@@ -240,12 +237,28 @@ pub fn format(h: HWND, which: usize) {
     }
 }
 
+/// Границы абзаца вокруг позиции: перенос строки по ширине окна абзац не делит.
+pub(crate) fn paragraph(text: &[u16], at: usize) -> (usize, usize) {
+    let at = at.min(text.len());
+    let start = text[..at]
+        .iter()
+        .rposition(|&c| c == 10)
+        .map_or(0, |i| i + 1);
+    let end = text[at..]
+        .iter()
+        .position(|&c| c == 10)
+        .map_or(text.len(), |i| at + i);
+    (start, end)
+}
+
 pub fn task(h: HWND, insert: bool) -> bool {
     let mut sel = CHARRANGE::default();
     msg(h, EM_EXGETSEL, 0, ptr(&mut sel));
-    let line = msg(h, EM_LINEFROMCHAR, sel.cpMin as usize, 0);
-    let start = msg(h, EM_LINEINDEX, line as usize, 0) as i32;
-    if start < 0 || (!insert && (sel.cpMin > start + 1 || sel.cpMin != sel.cpMax)) {
+    let Ok(all) = text(h) else { return false };
+    let all = all.encode_utf16().collect::<Vec<_>>();
+    let (start, end) = paragraph(&all, sel.cpMin.max(0) as usize);
+    let (start, end) = (start as i32, end as isize);
+    if !insert && (sel.cpMin > start + 1 || sel.cpMin != sel.cpMax) {
         return false;
     }
     let mut buf = [0u16; 4];
@@ -270,14 +283,8 @@ pub fn task(h: HWND, insert: bool) -> bool {
     msg(h, EM_SETSEL, start as usize, (start + len) as isize);
     msg(h, EM_REPLACESEL, 1, replace.0 as isize);
     if len == 1 {
-        let len = msg(
-            h,
-            windows::Win32::UI::Controls::EM_LINELENGTH,
-            start as usize,
-            0,
-        );
-        if len > 1 {
-            msg(h, EM_SETSEL, (start + 1) as usize, start as isize + len);
+        if end - start as isize > 1 {
+            msg(h, EM_SETSEL, (start + 1) as usize, end);
             let mut style = CHARFORMAT2W::default();
             style.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
             style.Base.dwMask = CFM_STRIKEOUT;

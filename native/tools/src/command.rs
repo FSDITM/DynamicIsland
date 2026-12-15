@@ -336,7 +336,7 @@ impl Index {
 pub enum Action {
     Hint,
     Copy(String),
-    Paste(usize),
+    Paste(u64),
     Main(String),
     City(String),
     Timer(u64),
@@ -418,7 +418,7 @@ impl Row {
     }
 }
 
-pub fn query(input: &str, search: &str, clips: &[String], index: &Index) -> Vec<Row> {
+pub fn query(input: &str, search: &str, clips: &[(u64, String)], index: &Index) -> Vec<Row> {
     let q = input.trim();
     if q.is_empty() || q.len() > 4096 {
         return vec![];
@@ -465,21 +465,20 @@ pub fn query(input: &str, search: &str, clips: &[String], index: &Index) -> Vec<
         }
     }
     if time::suggest(q) {
-        return vec![
-            if let Some(r) = time::parse(q, Local::now().naive_local()) {
-                Row::new(
-                    r.text.clone(),
-                    format!("Напомнить {} · Enter — сохранить", r.when()),
-                    Action::Reminder(r),
-                )
-            } else {
-                Row::new(
-                    "Напоминание",
-                    "Например, напомни позвонить маме завтра в 9",
-                    Action::Hint,
-                )
-            },
-        ];
+        if let Some(r) = time::parse(q, Local::now().naive_local()) {
+            return vec![Row::new(
+                r.text.clone(),
+                format!("Напомнить {} · Enter — сохранить", r.when()),
+                Action::Reminder(r),
+            )];
+        }
+        if time::explicit(q) {
+            return vec![Row::new(
+                "Напоминание",
+                "Например, напомни позвонить маме завтра в 9",
+                Action::Hint,
+            )];
+        }
     }
     let mut rows = vec![];
     if !rest.is_empty() {
@@ -499,16 +498,16 @@ pub fn query(input: &str, search: &str, clips: &[String], index: &Index) -> Vec<
         }
         if matches!(first, "буфер" | "кб" | "clip" | "clipboard") {
             let needle = rest.to_lowercase();
-            for (i, s) in clips
+            for (id, s) in clips
                 .iter()
-                .enumerate()
                 .filter(|(_, s)| s.to_lowercase().contains(&needle))
                 .take(8)
             {
+                let words = s.split_whitespace().take(100).collect::<Vec<_>>();
                 rows.push(Row::new(
-                    s.chars().take(100).collect::<String>(),
+                    words.join(" ").chars().take(100).collect::<String>(),
                     "Из буфера · Enter — вставить",
-                    Action::Paste(i),
+                    Action::Paste(*id),
                 ));
             }
             return rows;
@@ -537,6 +536,8 @@ pub fn query(input: &str, search: &str, clips: &[String], index: &Index) -> Vec<
         }
     }
     index.search(&lower, &mut rows);
+    // Сайт и поиск в интернете не должны пропадать из-за лимита строк.
+    let mut tail = vec![];
     static DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^(?:https?://\S+|[\p{L}][\w-]*(?:\.[\w-]+)*\.[\p{L}]{2,63}(?:/\S*)?)$")
             .unwrap()
@@ -547,7 +548,7 @@ pub fn query(input: &str, search: &str, clips: &[String], index: &Index) -> Vec<
         } else {
             format!("https://{q}")
         };
-        rows.push(Row::new(
+        tail.push(Row::new(
             format!("Открыть {q}"),
             "Сайт в браузере",
             Action::Url(link),
@@ -558,13 +559,14 @@ pub fn query(input: &str, search: &str, clips: &[String], index: &Index) -> Vec<
         && !search.contains(['\0', '\r', '\n', ' '])
     {
         let url = search.replace("{0}", &urlencoding::encode(q));
-        rows.push(Row::new(
+        tail.push(Row::new(
             format!("Искать в интернете · {q}"),
             "Enter — открыть в браузере",
             Action::Url(url),
         ))
     }
-    rows.truncate(9);
+    rows.truncate(9 - tail.len());
+    rows.extend(tail);
     rows
 }
 const SYSTEM: &[(&[&str], &str, &str)] = &[

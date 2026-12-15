@@ -213,49 +213,58 @@ pub(super) fn run(h: Hub, rx: Rx, tx: Tx, lyrics: Tx) {
         let mut player = Player::default();
         let mut cmd = Cmd::Refresh;
         let mut retries = 0;
-        while !h.stopped() {
-            match cmd {
-                Cmd::Stop => break,
-                Cmd::Refresh => {
-                    if let Ok(list) = m.GetSessions() {
-                        player.subscribed = list
-                            .into_iter()
-                            .map(|s| Subscription::new(s, &tx))
-                            .collect()
-                    }
-                }
-                Cmd::Action("power", _) => power(&h),
-                Cmd::Action(name, v) => {
-                    if let Some(s) = &player.selected {
-                        let (start, dur) = {
-                            let st = h.state.lock().unwrap();
-                            (st.start, st.duration)
-                        };
-                        let action = match name {
-                            "next" => s.TrySkipNextAsync(),
-                            "prev" => s.TrySkipPreviousAsync(),
-                            "seek" => s.TryChangePlaybackPositionAsync(start.saturating_add(
-                                (v.clamp(0., 1.) as f64 * dur as f64 * 1e7) as i64,
-                            )),
-                            _ => s.TryTogglePlayPauseAsync(),
-                        };
-                        let _ = action.and_then(|a| a.join());
-                    }
-                }
-                _ => (),
+        'events: while !h.stopped() {
+            // Накопившиеся события сводим к одному refresh, команды выполняем все.
+            let batch: Vec<Cmd> = std::iter::once(cmd)
+                .chain(rx.try_iter().take(256))
+                .collect();
+            if batch.iter().any(|c| matches!(c, Cmd::Stop)) {
+                break;
             }
-            let retry = if player.refresh(&h, &m, &lyrics).is_err() {
+            if batch.iter().any(|c| matches!(c, Cmd::Refresh)) {
+                if let Ok(list) = m.GetSessions() {
+                    player.subscribed = list
+                        .into_iter()
+                        .map(|s| Subscription::new(s, &tx))
+                        .collect()
+                }
+            }
+            for cmd in batch {
+                match cmd {
+                    Cmd::Stop => break 'events,
+                    Cmd::Action("power", _) => power(&h),
+                    Cmd::Action(name, v) => {
+                        if let Some(s) = &player.selected {
+                            let (start, dur) = {
+                                let st = h.state.lock().unwrap();
+                                (st.start, st.duration)
+                            };
+                            let action = match name {
+                                "next" => s.TrySkipNextAsync(),
+                                "prev" => s.TrySkipPreviousAsync(),
+                                "seek" => s.TryChangePlaybackPositionAsync(start.saturating_add(
+                                    (v.clamp(0., 1.) as f64 * dur as f64 * 1e7) as i64,
+                                )),
+                                _ => s.TryTogglePlayPauseAsync(),
+                            };
+                            let _ = action.and_then(|a| a.join());
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            let wait = if player.refresh(&h, &m, &lyrics).is_err() {
                 retries = u32::saturating_add(retries, 1);
-                retries <= 3
+                (retries <= 3).then(|| Duration::from_millis(450 << (retries - 1)))
             } else {
                 retries = 0;
-                player.retry_art
+                player
+                    .retry_art
+                    .then(|| player.art_at.saturating_duration_since(Instant::now()))
             };
-            cmd = if retry {
-                rx.recv_timeout(Duration::from_millis(450 << player.attempts.min(3)))
-                    .unwrap_or(Cmd::Data)
-            } else {
-                rx.recv().unwrap_or(Cmd::Stop)
+            cmd = match wait {
+                Some(wait) => rx.recv_timeout(wait).unwrap_or(Cmd::Data),
+                None => rx.recv().unwrap_or(Cmd::Stop),
             };
         }
         if let Ok(t) = cur {
@@ -283,7 +292,6 @@ pub(super) fn run(h: Hub, rx: Rx, tx: Tx, lyrics: Tx) {
         let _ = PowerManager::RemovePowerSupplyStatusChanged(t);
     }
 }
-#[derive(Default)]
 struct Player {
     subscribed: Vec<Subscription>,
     selected: Option<Session>,
@@ -291,6 +299,23 @@ struct Player {
     track: (String, String, String),
     retry_art: bool,
     attempts: u8,
+    // Срок следующей попытки: события плеера попытки не расходуют.
+    art_at: Instant,
+    previous_art: Option<Arc<Image>>,
+}
+impl Default for Player {
+    fn default() -> Self {
+        Self {
+            subscribed: Vec::new(),
+            selected: None,
+            last: String::new(),
+            track: Default::default(),
+            retry_art: false,
+            attempts: 0,
+            art_at: Instant::now(),
+            previous_art: None,
+        }
+    }
 }
 impl Player {
     fn refresh(&mut self, h: &Shared, m: &Manager, lyrics: &Tx) -> Result<()> {
@@ -342,6 +367,7 @@ impl Player {
             self.track = track;
             self.attempts = 0;
             self.retry_art = true;
+            self.art_at = Instant::now();
         }
         let mut start = 0;
         let (position, duration) = if let Ok(t) = session.GetTimelineProperties() {
@@ -360,12 +386,15 @@ impl Player {
         };
         self.selected = Some(session.clone());
         let resumed = playing && !h.state.lock().unwrap().playing;
-        let mut previous_art = None;
+        let mut old_duration = 0.;
         h.update(|s| {
+            old_duration = s.duration;
             if changed {
                 s.title = self.track.1.clone();
                 s.artist = self.track.2.clone();
-                previous_art = s.art.take();
+                if let Some(art) = s.art.take() {
+                    self.previous_art = Some(art);
+                }
                 s.lines = Default::default()
             }
             s.start = start;
@@ -375,18 +404,25 @@ impl Player {
             s.playing = playing;
             s.can_seek = f.weight >= 4;
         });
-        if playing && (resumed || changed) {
+        let new_duration = duration as u32 > 0 && duration as u32 != old_duration as u32;
+        if playing && (resumed || changed || new_duration) {
             let _ = lyrics.send(Cmd::Data);
         }
-        if self.retry_art {
+        if self.retry_art && Instant::now() >= self.art_at {
+            const DELAYS: [u64; 6] = [450, 900, 1800, 3500, 6000, 6000];
+            self.art_at =
+                Instant::now() + Duration::from_millis(DELAYS[usize::from(self.attempts.min(5))]);
             self.attempts += 1;
-            let art = props
-                .Thumbnail()
-                .ok()
-                .and_then(read_image)
-                .filter(|im| previous_art.as_ref().is_none_or(|old| old.bgra != im.bgra));
-            self.retry_art = art.is_none() && self.attempts < 6;
-            if art.is_some() {
+            let art = props.Thumbnail().ok().and_then(read_image);
+            let stale = art.as_ref().is_some_and(|im| {
+                self.previous_art
+                    .as_ref()
+                    .is_some_and(|old| old.bgra == im.bgra)
+            });
+            self.retry_art = (art.is_none() || stale) && self.attempts < 6;
+            // Картинку прошлого трека не берём сразу; у альбома она общая, поэтому
+            // со второй попытки показываем, но продолжаем ждать новую.
+            if art.is_some() && (!stale || self.attempts > 1) {
                 h.update(|s| s.art = art);
             }
         }

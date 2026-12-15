@@ -97,7 +97,8 @@ fn apply(desired: &BTreeSet<String>) -> io::Result<()> {
             continue;
         }
         let result = (|| -> io::Result<()> {
-            let app = hkcu.open_subkey_with_flags(format!(r"{ROOT}\{id}"), KEY_READ | KEY_WRITE)?;
+            // Запасного ID может ещё не быть в реестре — тогда создаём, как C#.
+            let app = hkcu.create_subkey(format!(r"{ROOT}\{id}"))?.0;
             let original = current(&app)?;
             if original != 0 {
                 journal.set_value(id, &original)?;
@@ -147,13 +148,36 @@ fn desired(cfg: &Value) -> BTreeSet<String> {
     let mut included = tokens(cfg, "islandOnlyApps");
     included.retain(|n| n.chars().count() >= 4);
     let blocked = tokens(cfg, "notificationBlocklist");
-    let Ok(root) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(ROOT) else {
-        return BTreeSet::new();
-    };
-    root.enum_keys()
-        .filter_map(Result::ok)
-        .filter(|id| matches_any(id, &included) && !matches_any(id, &blocked))
-        .collect()
+    let existing = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(ROOT)
+        .map(|root| root.enum_keys().filter_map(Result::ok).collect::<Vec<_>>())
+        .unwrap_or_default();
+    targets(&existing, &included, &blocked)
+}
+// У этих приложений запись в реестре появляется только после первого уведомления.
+const KNOWN_IDS: [(&str, &str); 2] = [
+    ("telegram", "Telegram.TelegramDesktop"),
+    ("discord", "com.squirrel.Discord.Discord"),
+];
+fn targets(existing: &[String], included: &[String], blocked: &[String]) -> BTreeSet<String> {
+    let mut result = BTreeSet::new();
+    for token in included {
+        let mut found: Vec<&str> = existing
+            .iter()
+            .map(String::as_str)
+            .filter(|id| id.to_lowercase().contains(token.as_str()))
+            .collect();
+        if found.is_empty() {
+            found.extend(KNOWN_IDS.iter().find(|k| k.0 == token).map(|k| k.1));
+        }
+        result.extend(
+            found
+                .into_iter()
+                .filter(|id| !matches_any(id, blocked))
+                .map(str::to_owned),
+        );
+    }
+    result
 }
 
 // Системная SQLite. Открываем базу только для чтения, не копируем её во временную папку.
@@ -343,7 +367,7 @@ fn card(n: &UserNotification, blocked: &[String]) -> Option<Card> {
         subtitle: if body.is_empty() { app } else { body },
         image,
         seconds: 7.,
-        file: None,
+        ..Default::default()
     })
 }
 pub(super) fn run(h: Hub, rx: Rx, _: Tx) {
@@ -365,14 +389,17 @@ pub(super) fn run(h: Hub, rx: Rx, _: Tx) {
             None
         };
         let available = notifications.is_some();
-        if active.as_ref() != Some(&(available, cfg.clone())) {
-            let targets = if available {
-                desired(&cfg)
-            } else {
-                BTreeSet::new()
-            };
-            if apply(&targets).is_ok() {
-                active = Some((available, cfg.clone()));
+        // Список пересчитывается каждый раз: в реестре может появиться новое приложение.
+        let targets = if available {
+            desired(&cfg)
+        } else {
+            BTreeSet::new()
+        };
+        let state = (targets, cfg.clone());
+        if active.as_ref() != Some(&state) {
+            let closed = banner_lock(&h);
+            if !*closed && apply(&state.0).is_ok() {
+                active = Some(state);
             }
         }
         if let Some(items) = notifications {
@@ -411,6 +438,15 @@ pub(super) fn run(h: Hub, rx: Rx, _: Tx) {
             break;
         }
     }
+    let _lock = banner_lock(&h);
+    let _ = apply(&BTreeSet::new());
+}
+fn banner_lock(h: &Shared) -> std::sync::MutexGuard<'_, bool> {
+    h.banners.lock().unwrap_or_else(|e| e.into_inner())
+}
+pub(super) fn restore_banners(h: &Shared) {
+    let mut closed = banner_lock(h);
+    *closed = true;
     let _ = apply(&BTreeSet::new());
 }
 #[cfg(test)]
@@ -433,6 +469,17 @@ mod tests {
             avatar_path("file:///C:/Users/me/AppData/a%20b", &roots).unwrap(),
             roots[0].join("a b")
         );
+    }
+    #[test]
+    fn fallback_ids() {
+        let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let t = targets(&[], &s(&["telegram", "discord", "viber"]), &s(&["discord"]));
+        assert_eq!(
+            t.into_iter().collect::<Vec<_>>(),
+            ["Telegram.TelegramDesktop"]
+        );
+        let t = targets(&s(&["My.Telegram"]), &s(&["telegram"]), &[]);
+        assert_eq!(t.into_iter().collect::<Vec<_>>(), ["My.Telegram"]);
     }
     #[test]
     fn rejects_nested_keys() {

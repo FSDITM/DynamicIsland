@@ -31,10 +31,22 @@ fn fail(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Сообщение для карточки; `open` — сохранённый файл или https-ссылка из QR.
+pub struct Notice {
+    pub text: String,
+    pub open: Option<String>,
+}
+impl From<String> for Notice {
+    fn from(text: String) -> Self {
+        Self { text, open: None }
+    }
+}
+
 enum Event {
     Files(Vec<String>),
     Message(String),
-    Copy(Payload, String),
+    Notice(Notice),
+    Copy(Payload, Notice),
     Color(String),
     Started(Instant),
 }
@@ -48,8 +60,11 @@ pub struct Capture {
     pending: Option<(HWND, u32, Instant)>,
     sender: Sender<Event>,
     receiver: Receiver<Event>,
+    /// Выделение области или инструмент.
     worker: Option<JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
+    /// Идущая запись: инструменты работают параллельно с ней.
+    recorder: Option<(JoinHandle<()>, Arc<AtomicBool>)>,
     recording: Option<Instant>,
     registered: bool,
     retry: u8,
@@ -81,6 +96,7 @@ impl Capture {
             colors: vec![],
             worker: None,
             cancel: Arc::default(),
+            recorder: None,
             recording: None,
             registered,
             retry: 0,
@@ -114,21 +130,27 @@ impl Capture {
     pub fn shelf_clear(&mut self) {
         self.shelf.clear()
     }
+    /// Убрать с полки файлы, которых уже нет на диске.
+    pub fn shelf_prune(&mut self) {
+        self.shelf.retain(|p| exists(p))
+    }
     pub fn drag(&self, index: Option<usize>) -> Res<()> {
-        let paths = match index {
-            Some(i) => std::slice::from_ref(self.shelf.get(i).ok_or("Файл удалён")?),
-            None => &self.shelf,
+        let mut paths = match index {
+            Some(i) => vec![self.shelf.get(i).ok_or("Файл удалён")?.clone()],
+            None if self.shelf.is_empty() => return Err("Полка пуста".into()),
+            None => self.shelf.clone(),
         };
+        paths.retain(|p| exists(p));
         if paths.is_empty() {
-            return Err("Полка пуста".into());
+            return Err("Файл удалён".into());
         }
-        shelf::drag(paths).map_err(fail)
+        shelf::drag(&paths).map_err(fail)
     }
-    pub fn pin(&mut self, index: usize) -> Res<()> {
-        self.history.pin(index)
+    pub fn pin(&mut self, id: u64) -> Res<()> {
+        self.history.pin(id)
     }
-    pub fn remove(&mut self, index: usize) -> Res<()> {
-        self.history.remove(index)
+    pub fn remove(&mut self, id: u64) -> Res<()> {
+        self.history.remove(id)
     }
     pub fn clear(&mut self) {
         self.history.list.retain(|c| c.pinned)
@@ -168,18 +190,18 @@ impl Capture {
     pub fn copy_png(&mut self, bytes: &[u8]) -> Res<()> {
         self.put(Payload::from_png(bytes)?)
     }
-    pub fn copy(&mut self, i: usize) -> Res<()> {
-        self.write_index(i, false)
+    pub fn copy(&mut self, id: u64) -> Res<()> {
+        self.write_clip(id, false)
     }
-    fn write_index(&mut self, i: usize, plain: bool) -> Res<()> {
+    fn write_clip(&mut self, id: u64, plain: bool) -> Res<()> {
         self.pending = None;
-        let item = self.clips().get(i).ok_or("Запись удалена")?;
+        let item = &self.history.list[self.history.index(id)?];
         self.seq = clipboard::write(self.owner, &item.data, plain, None)?;
         Ok(())
     }
-    pub fn paste(&mut self, i: usize, plain: bool) -> Res<()> {
+    pub fn paste(&mut self, id: u64, plain: bool) -> Res<()> {
         let target = unsafe { GetForegroundWindow() };
-        self.write_index(i, plain)?;
+        self.write_clip(id, plain)?;
         self.pending = Some((target, self.seq, Instant::now()));
         Ok(())
     }
@@ -195,7 +217,7 @@ impl Capture {
     pub fn recording(&self) -> Option<Duration> {
         self.recording.map(|t| t.elapsed())
     }
-    pub fn poll(&mut self) -> Vec<String> {
+    pub fn poll(&mut self) -> Vec<Notice> {
         let mut messages = vec![];
         if self.retry > 0 {
             self.read_clipboard()
@@ -205,15 +227,19 @@ impl Capture {
                 Ok(false) if start.elapsed() < Duration::from_secs(2) => {
                     self.pending = Some((target, seq, start))
                 }
-                Ok(false) => messages.push("Вставка отменена, клавиши зажаты".into()),
-                Err(e) => messages.push(e),
+                Ok(false) => {
+                    messages.push(Notice::from("Вставка отменена, клавиши зажаты".to_string()))
+                }
+                Err(e) => messages.push(e.into()),
                 Ok(true) => {}
             }
         }
         let done = self.worker.as_ref().is_some_and(JoinHandle::is_finished);
+        let recorded = self.recorder.as_ref().is_some_and(|r| r.0.is_finished());
         while let Ok(event) = self.receiver.try_recv() {
             match event {
-                Event::Message(s) => messages.push(s),
+                Event::Message(s) => messages.push(s.into()),
+                Event::Notice(n) => messages.push(n),
                 Event::Files(list) => {
                     let mut known = self
                         .shelf
@@ -224,12 +250,16 @@ impl Capture {
                         if self.shelf.len() >= 4096 {
                             break;
                         }
-                        if known.insert(path.to_lowercase()) {
+                        if exists(&path) && known.insert(path.to_lowercase()) {
                             self.shelf.push(path)
                         }
                     }
                 }
-                Event::Started(t) => self.recording = Some(t),
+                Event::Started(t) => {
+                    self.recording = Some(t);
+                    // Запись уходит в свой слот и освобождает место для инструментов.
+                    self.recorder = self.worker.take().map(|w| (w, self.cancel.clone()));
+                }
                 Event::Color(hex) => {
                     self.colors.retain(|s| s != &hex);
                     self.colors.insert(0, hex.clone());
@@ -237,18 +267,26 @@ impl Capture {
                     messages.push(
                         self.copy_text(&hex)
                             .map(|_| format!("Цвет скопирован · {hex}"))
-                            .unwrap_or_else(|e| e),
+                            .unwrap_or_else(|e| e)
+                            .into(),
                     );
                 }
-                Event::Copy(data, title) => {
-                    messages.push(self.put(data).map(|_| title).unwrap_or_else(|e| e))
-                }
+                Event::Copy(data, notice) => messages.push(match self.put(data) {
+                    Ok(()) => notice,
+                    Err(e) => e.into(),
+                }),
             }
         }
-        if done {
+        // Слот мог освободиться выше, если запись только что началась.
+        if done && self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+            if self.worker.take().is_some_and(|w| w.join().is_err()) {
+                messages.push("Ошибка захвата".to_string().into())
+            }
+        }
+        if recorded {
             self.recording = None;
-            if self.worker.take().unwrap().join().is_err() {
-                messages.push("Ошибка захвата".into())
+            if self.recorder.take().is_some_and(|r| r.0.join().is_err()) {
+                messages.push("Ошибка записи".to_string().into())
             }
         }
         messages
@@ -256,8 +294,10 @@ impl Capture {
     pub fn run(&mut self, kind: &str) -> Res<()> {
         match kind {
             "plain" => return self.plain(),
-            "record" if self.recording.is_some() => {
-                self.cancel.store(true, Ordering::Release);
+            "record" if self.recorder.is_some() => {
+                if let Some((_, stop)) = &self.recorder {
+                    stop.store(true, Ordering::Release);
+                }
                 return Ok(());
             }
             "shots_folder" | "records_folder" => {
@@ -312,10 +352,17 @@ impl Drop for Capture {
                 let _ = RevokeDragDrop(self.owner);
             }
         }
+        if let Some((t, stop)) = self.recorder.take() {
+            stop.store(true, Ordering::Release);
+            let _ = t.join();
+        }
         if let Some(t) = self.worker.take() {
             let _ = t.join();
         }
     }
+}
+fn exists(path: &str) -> bool {
+    std::path::Path::new(path).exists()
 }
 fn folder(cfg: &Value, video: bool) -> Res<PathBuf> {
     let s = cfg[if video {

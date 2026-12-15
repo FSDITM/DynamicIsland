@@ -16,7 +16,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
-        System::{Com::*, LibraryLoader::*},
+        System::{Com::*, DataExchange::*, LibraryLoader::*, Memory::*},
         UI::{
             Controls::{RichEdit::EM_PASTESPECIAL, EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL},
             HiDpi::*,
@@ -29,7 +29,7 @@ use windows::{
 pub(super) enum Mode {
     Command {
         prefill: String,
-        clips: Vec<String>,
+        clips: Vec<(u64, String)>,
         search: String,
     },
     Note(Document),
@@ -502,12 +502,16 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
                             }
                         });
                         if let Err(e) = result {
-                            let _ = MessageBoxW(
-                                Some(h),
-                                &HSTRING::from(e),
-                                w!("Заметка не сохранена"),
-                                MB_ICONERROR | MB_OK,
-                            );
+                            if !close {
+                                let _ = MessageBoxW(
+                                    Some(h),
+                                    &HSTRING::from(e),
+                                    w!("Заметка не сохранена"),
+                                    MB_ICONERROR | MB_OK,
+                                );
+                            } else if discard(h, edit, &e) {
+                                break;
+                            }
                             continue;
                         }
                         dirty = false;
@@ -763,6 +767,53 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
         row.run(&tool, ctrl, shift)
     }
     Ok(())
+}
+
+/// Заметка не сохраняется: закрыть её можно, но текст сначала уходит в буфер.
+unsafe fn discard(h: HWND, edit: HWND, error: &str) -> bool {
+    let ask = |text: String| {
+        MessageBoxW(
+            Some(h),
+            &HSTRING::from(text),
+            w!("Заметка не сохранена"),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDYES
+    };
+    ask(format!(
+        "{error}\n\nЗакрыть без сохранения? Текст будет скопирован в буфер обмена."
+    )) && (rich::text(edit).is_ok_and(|t| to_clipboard(h, &t))
+        || ask("Скопировать текст не удалось. Всё равно закрыть и потерять его?".into()))
+}
+
+/// Пишем в буфер сами: при выходе из программы события уже могут не обработаться.
+unsafe fn to_clipboard(h: HWND, text: &str) -> bool {
+    let data: Vec<u16> = text
+        .replace('\n', "\r\n")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    if OpenClipboard(Some(h)).is_err() {
+        return false;
+    }
+    let copied = (|| {
+        EmptyClipboard().ok()?;
+        let memory = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2).ok()?;
+        let target = GlobalLock(memory);
+        if target.is_null() {
+            let _ = GlobalFree(Some(memory));
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), target.cast(), data.len());
+        let _ = GlobalUnlock(memory);
+        // 13 — CF_UNICODETEXT.
+        if SetClipboardData(13, Some(HANDLE(memory.0))).is_err() {
+            let _ = GlobalFree(Some(memory));
+            return None;
+        }
+        Some(())
+    })();
+    let _ = CloseClipboard();
+    copied.is_some()
 }
 
 unsafe fn resize(h: HWND, scale: f32, width: i32, count: usize) {

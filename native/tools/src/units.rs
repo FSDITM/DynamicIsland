@@ -175,10 +175,15 @@ pub(crate) fn parse(body: &[u8]) -> Option<Rates> {
 pub fn currency(n: f64, a: String, b: String) -> Option<String> {
     static CACHE: Mutex<Option<(Instant, Option<Rates>)>> = Mutex::new(None);
     let mut cache = CACHE.lock().ok()?;
-    if cache.as_ref().is_none_or(|(ts, data)| {
-        ts.elapsed() > Duration::from_secs(if data.is_some() { 21600 } else { 30 })
-    }) {
-        *cache = Some((Instant::now(), rates()));
+    // Хранится срок следующего запроса. При неудаче остаются прежние курсы.
+    if cache
+        .as_ref()
+        .is_none_or(|(until, _)| Instant::now() >= *until)
+    {
+        let fresh = rates();
+        let wait = Duration::from_secs(if fresh.is_some() { 21600 } else { 30 });
+        let old = cache.take().and_then(|c| c.1);
+        *cache = Some((Instant::now() + wait, fresh.or(old)));
     }
     let rates = cache.as_ref()?.1.as_ref()?;
     let value = n * rates.get(&a)? / rates.get(&b)?;

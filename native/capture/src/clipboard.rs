@@ -1,7 +1,12 @@
 use crate::{fail, shelf, Res};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
-use std::{io::Cursor, path::PathBuf, time::SystemTime};
+use std::{
+    io::{Cursor, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::SystemTime,
+};
 use windows::{
     core::{w, HSTRING},
     Win32::{
@@ -80,7 +85,10 @@ impl Payload {
         }
     }
 }
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub struct Clip {
+    /// Постоянный номер записи: не меняется при перестановках в списке.
+    pub id: u64,
     pub preview: String,
     pub kind: &'static str,
     pub pinned: bool,
@@ -91,11 +99,20 @@ impl Clip {
     fn new(data: Payload, time: SystemTime, pinned: bool) -> Self {
         let (kind, preview) = data.preview();
         Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             preview,
             kind,
             pinned,
             time,
             data,
+        }
+    }
+    /// Полный текст записи для поиска; у изображения — его подпись.
+    pub fn full_text(&self) -> String {
+        match &self.data {
+            Payload::Text(t) => t.clone(),
+            Payload::Files(f) => f.join("\n"),
+            Payload::Image(..) => self.preview.clone(),
         }
     }
     pub fn png(&self) -> Option<&[u8]> {
@@ -119,12 +136,14 @@ impl History {
         if !self.enabled || data.size() > BUDGET {
             return;
         }
-        let mut pinned = false;
-        if let Some(i) = self.list.iter().position(|c| c.data == data) {
-            pinned = self.list.remove(i).pinned;
+        let old = self.list.iter().position(|c| c.data == data);
+        let old = old.map(|i| self.list.remove(i));
+        let mut clip = Clip::new(data, SystemTime::now(), false);
+        if let Some(old) = old {
+            clip.id = old.id;
+            clip.pinned = old.pinned;
         }
-        self.list
-            .insert(0, Clip::new(data, SystemTime::now(), pinned));
+        self.list.insert(0, clip);
         self.trim();
     }
     pub fn trim(&mut self) {
@@ -140,9 +159,15 @@ impl History {
             self.enabled && n <= self.limit && bytes <= BUDGET
         });
     }
-    pub fn pin(&mut self, i: usize) -> Res<()> {
-        let clip = self.list.get_mut(i).ok_or("Запись удалена")?;
-
+    pub fn index(&self, id: u64) -> Res<usize> {
+        self.list
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or_else(|| "Запись удалена".into())
+    }
+    pub fn pin(&mut self, id: u64) -> Res<()> {
+        let i = self.index(id)?;
+        let clip = &mut self.list[i];
         clip.pinned = !clip.pinned;
         if let Err(e) = self.save() {
             self.list[i].pinned = !self.list[i].pinned;
@@ -151,10 +176,8 @@ impl History {
         self.trim();
         Ok(())
     }
-    pub fn remove(&mut self, i: usize) -> Res<()> {
-        if i >= self.list.len() {
-            return Err("Запись удалена".into());
-        }
+    pub fn remove(&mut self, id: u64) -> Res<()> {
+        let i = self.index(id)?;
         let clip = self.list.remove(i);
         if clip.pinned {
             if let Err(e) = self.save() {
@@ -165,7 +188,7 @@ impl History {
         Ok(())
     }
     pub fn load(&mut self) {
-        if let Err(e) = self.try_load() {
+        if let Err(e) = Self::path().and_then(|dir| self.try_load(&dir)) {
             self.load_error = Some(e)
         }
     }
@@ -175,11 +198,10 @@ impl History {
                 .join("DynamicIsland"),
         )
     }
-    fn try_load(&mut self) -> Res<()> {
-        let dir = Self::path()?;
+    fn try_load(&mut self, dir: &Path) -> Res<()> {
         let path = dir.join("clipboard.dpapi");
-        let (json, legacy) = match std::fs::read(path) {
-            Ok(bytes) => (protect(&bytes, false)?, false),
+        let (source, legacy) = match std::fs::read(&path) {
+            Ok(bytes) => (bytes, false),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 match std::fs::read(dir.join("clipboard.json")) {
                     Ok(bytes) => (bytes, true),
@@ -189,13 +211,24 @@ impl History {
             }
             Err(e) => return Err(fail(e)),
         };
-        if json.len() > BUDGET {
-            return Err("Слишком большой файл закреплений".into());
-        }
-        let clips: Vec<serde_json::Value> = serde_json::from_slice(&json).map_err(fail)?;
+        let parsed = (|| -> Res<Vec<serde_json::Value>> {
+            let json = if legacy {
+                source.clone()
+            } else {
+                protect(&source, false)?
+            };
+            if json.len() > BUDGET {
+                return Err("Слишком большой файл закреплений".into());
+            }
+            serde_json::from_slice(&json).map_err(fail)
+        })();
+        let mut damaged = parsed.is_err();
         let mut list = vec![];
-        for item in clips {
-            let data = Payload::load(&item, legacy)?;
+        for item in parsed.unwrap_or_default() {
+            let Ok(data) = Payload::load(&item, legacy) else {
+                damaged = true;
+                continue;
+            };
             let time = item["Time"]
                 .as_str()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
@@ -204,8 +237,17 @@ impl History {
             list.push(Clip::new(data, time, true))
         }
         self.list = list;
+        // Копия повреждённого файла позволяет перезаписывать оригинал без потерь.
+        if damaged {
+            let name = if legacy {
+                "clipboard.json.bad"
+            } else {
+                "clipboard.dpapi.bad"
+            };
+            std::fs::write(dir.join(name), &source).map_err(fail)?;
+        }
         // Прежний файл сохраняем для возможности отката на 2.1.1.
-        if legacy {
+        if legacy && !self.list.is_empty() {
             self.save()?
         }
         Ok(())
@@ -235,7 +277,12 @@ impl History {
         let dir = Self::path()?;
         std::fs::create_dir_all(&dir).map_err(fail)?;
         let tmp = dir.join(format!("clipboard-{}.tmp", std::process::id()));
-        std::fs::write(&tmp, cipher).map_err(fail)?;
+        std::fs::File::create(&tmp)
+            .and_then(|mut file| {
+                file.write_all(&cipher)?;
+                file.sync_all()
+            })
+            .map_err(fail)?;
         unsafe {
             MoveFileExW(
                 &HSTRING::from(tmp.as_os_str()),
@@ -524,6 +571,43 @@ mod tests {
         h.push(Payload::Text("в".into()));
         assert_eq!(h.list.len(), 1);
         assert!(h.list[0].pinned);
+    }
+    #[test]
+    fn id_survives_reorder() {
+        let mut h = History {
+            enabled: true,
+            limit: 10,
+            ..Default::default()
+        };
+        h.push(Payload::Text("а".into()));
+        let id = h.list[0].id;
+        h.push(Payload::Text("б".into()));
+        assert_eq!(h.index(id).unwrap(), 1);
+        h.push(Payload::Text("а".into()));
+        assert_eq!(h.index(id).unwrap(), 0);
+        h.remove(id).unwrap();
+        assert!(h.remove(id).is_err());
+    }
+    #[test]
+    fn damaged_file_is_copied_and_bad_record_skipped() {
+        let dir = std::env::temp_dir().join(format!("di-clip-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clipboard.dpapi");
+        let bad = dir.join("clipboard.dpapi.bad");
+
+        let json = br#"[{"Text":"one"},{"Png":"!"},{"Text":"two"}]"#;
+        std::fs::write(&path, protect(json, true).unwrap()).unwrap();
+        let mut h = History::default();
+        h.try_load(&dir).unwrap();
+        assert_eq!(h.list.len(), 2);
+        assert_eq!(std::fs::read(&bad).unwrap(), std::fs::read(&path).unwrap());
+
+        std::fs::write(&path, b"broken").unwrap();
+        let mut h = History::default();
+        h.try_load(&dir).unwrap();
+        assert!(h.list.is_empty());
+        assert_eq!(std::fs::read(&bad).unwrap(), b"broken");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn pinned_formats_preserved() {

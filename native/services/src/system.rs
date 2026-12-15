@@ -18,6 +18,7 @@ use windows::{
         Foundation::{HWND, LPARAM, WPARAM},
         Media::Audio::{Endpoints::IAudioEndpointVolume, *},
         NetworkManagement::{IpHelper::*, Rras::*},
+        Networking::WinSock::AF_INET,
         System::{
             Com::{StructuredStorage::*, *},
             Power::SetSuspendState,
@@ -215,6 +216,10 @@ fn radios(h: &Shared, cmd: &str) -> Result<()> {
         s.wifi = wifi;
         s.bluetooth = bt;
     });
+    // Периодическое обновление: список устройств слишком дорог.
+    if cmd == "sync" {
+        return Ok(());
+    }
     let connected = BluetoothDevice::GetDeviceSelectorFromConnectionStatus(
         BluetoothConnectionStatus::Connected,
     )
@@ -274,6 +279,23 @@ fn system_file(name: &str) -> String {
 fn wide(s: &[u16]) -> String {
     String::from_utf16_lossy(&s[..s.iter().position(|v| *v == 0).unwrap_or(s.len())])
 }
+fn ipv4_interfaces() -> Vec<u64> {
+    unsafe {
+        let mut table = null_mut();
+        if GetUnicastIpAddressTable(AF_INET, &mut table).0 != 0 || table.is_null() {
+            return vec![];
+        }
+        let found = std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(),
+            (*table).NumEntries as usize,
+        )
+        .iter()
+        .map(|r| r.InterfaceLuid.Value)
+        .collect();
+        FreeMibTable(table.cast());
+        found
+    }
+}
 fn active_vpn() -> Option<String> {
     unsafe {
         let mut table = null_mut();
@@ -284,8 +306,10 @@ fn active_vpn() -> Option<String> {
             std::ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>(),
             (*table).NumEntries as usize,
         );
+        let addressed = ipv4_interfaces();
         let name = rows.iter().find_map(|r| {
-            if r.OperStatus.0 != 1 || r.Type == 24 {
+            // Адаптер без IPv4-адреса — «спящий», считаем выключенным.
+            if r.OperStatus.0 != 1 || r.Type == 24 || !addressed.contains(&r.InterfaceLuid.Value) {
                 return None;
             }
             let text = format!("{} {}", wide(&r.Alias), wide(&r.Description)).to_lowercase();
@@ -298,6 +322,7 @@ fn active_vpn() -> Option<String> {
                 "warp",
                 "mullvad",
                 "nord",
+                "proton",
                 "openvpn",
                 "happ",
                 "v2ray",
@@ -322,7 +347,7 @@ fn active_vpn() -> Option<String> {
         name
     }
 }
-fn toggle_vpn() -> bool {
+fn toggle_vpn(h: &Shared) -> bool {
     let mut names = vec![RASENTRYNAMEW::default(); 128];
     let mut connections = vec![RASCONNW::default(); 128];
     let mut count = 0;
@@ -359,6 +384,11 @@ fn toggle_vpn() -> bool {
         if active.contains(key) && Path::new(path).is_file() {
             return execute(path, &["disconnect"]);
         }
+    }
+    // Чужой активный VPN не трогаем и второй поверх него не подключаем.
+    if !active.is_empty() {
+        h.card("VPN уже подключён", "Отключите его в самом приложении", 4.);
+        return true;
     }
     unsafe {
         if RasEnumEntriesW(
@@ -418,14 +448,11 @@ pub(super) fn controls(h: Hub, rx: Rx, _: Tx) {
                 &[if name == "restart" { "/r" } else { "/s" }, "/t", "0"],
             ),
             "theme" => theme(true).map(|d| h.update(|s| s.dark = d)).is_ok(),
-            "vpn" => toggle_vpn(),
-            "wifi" | "bluetooth" => radios(&h, name).is_ok(),
-            "controls" => {
+            "controls" | "sync" => {
                 let _ = audio(&h, name, v);
                 if let Ok(d) = theme(false) {
                     h.update(|s| s.dark = d);
                 }
-                let _ = radios(&h, name);
                 true
             }
             _ => audio(&h, name, v).is_ok(),
@@ -436,6 +463,39 @@ pub(super) fn controls(h: Hub, rx: Rx, _: Tx) {
                 "Устройство или служба недоступны",
                 3.,
             );
+        }
+    }
+}
+pub(super) fn radio(h: Hub, rx: Rx, _: Tx) {
+    while let Ok(first) = rx.recv() {
+        // Пока шёл долгий вызов, могли накопиться обновления — выполняем одно.
+        let mut refresh = None;
+        for cmd in std::iter::once(first).chain(rx.try_iter()) {
+            if h.stopped() {
+                return;
+            }
+            let ok = match cmd {
+                Cmd::Stop => return,
+                Cmd::Action("vpn", _) => toggle_vpn(&h),
+                Cmd::Action(name @ ("wifi" | "bluetooth"), _) => radios(&h, name).is_ok(),
+                Cmd::Action(name, _) => {
+                    if refresh != Some("controls") {
+                        refresh = Some(name);
+                    }
+                    true
+                }
+                _ => true,
+            };
+            if !ok {
+                h.card(
+                    "Команда не выполнена",
+                    "Устройство или служба недоступны",
+                    3.,
+                );
+            }
+        }
+        if let Some(name) = refresh {
+            let _ = radios(&h, name);
         }
     }
 }
@@ -472,7 +532,8 @@ pub(super) fn vpn(h: Hub, rx: Rx, tx: Tx) {
                     continue;
                 }
             }
-            if previous.is_some() && enabled {
+            // Только смена самого подключения, не переключатель события.
+            if previous.as_ref().is_some_and(|(was, _)| *was != active) && enabled {
                 h.card(
                     if up {
                         "VPN подключён"

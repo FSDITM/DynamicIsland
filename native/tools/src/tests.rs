@@ -225,11 +225,42 @@ mod tests {
         let rows = command::query(
             "кб второй",
             "https://yandex.ru/search/?text={0}",
-            &["Первый".into(), "Второй".into()],
+            &[(7, "Первый".into()), (9, "Второй".into())],
             &command::Index::default(),
         );
         assert_eq!(rows.len(), 1);
-        assert!(matches!(rows[0].action, command::Action::Paste(1)));
+        assert!(matches!(rows[0].action, command::Action::Paste(9)));
+    }
+    #[test]
+    fn day_words_beat_weekday() {
+        let now = "2026-11-07T12:00:00"
+            .parse::<chrono::NaiveDateTime>()
+            .unwrap();
+        for (s, day) in [
+            ("завтра в 9 отчёт за пятницу", "08"),
+            ("через 2 дня отчёт в среду", "09"),
+            ("в понедельник в 9 встреча", "09"),
+        ] {
+            let r = time::parse(s, now).unwrap();
+            assert_eq!(r.at.format("%d").to_string(), day, "{s}");
+        }
+        assert_eq!(time::parse("по средам в 9 завтра", now).unwrap().repeat, 2);
+    }
+    #[test]
+    fn rows_keep_search_and_plain_words() {
+        let idx = command::Index::default();
+        let url = "https://yandex.ru/search/?text={0}";
+        for q in ["every breath you take", "github every.to"] {
+            let rows = command::query(q, url, &[], &idx);
+            assert!(rows.last().unwrap().title.starts_with("Искать в интернете"));
+        }
+    }
+    #[test]
+    fn paragraph_bounds() {
+        let t: Vec<u16> = "один\nдва три\nx".encode_utf16().collect();
+        assert_eq!(crate::rich::paragraph(&t, 9), (5, 12));
+        assert_eq!(crate::rich::paragraph(&t, 0), (0, 4));
+        assert_eq!(crate::rich::paragraph(&t, 14), (13, 14));
     }
     #[test]
     fn dates() {

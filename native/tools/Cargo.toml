@@ -15,7 +15,7 @@ qrcode = {version="0.14",default-features=false}
 png = "0.18"
 urlencoding = "2"
 windows = {version="0.62", features=[
-"Win32_Foundation","Win32_System_LibraryLoader","Win32_System_Com","Win32_UI_Shell",
+"Win32_Foundation","Win32_System_DataExchange","Win32_System_Memory","Win32_System_LibraryLoader","Win32_System_Com","Win32_UI_Shell",
 "Win32_UI_Controls","Win32_UI_Controls_RichEdit","Win32_UI_WindowsAndMessaging","Win32_UI_Input_KeyboardAndMouse",
 "Win32_UI_HiDpi","Win32_Graphics_Gdi","Win32_Graphics_Dwm","Win32_Networking_WinHttp",
 "Win32_UI_TextServices","Win32_System_Ole","Win32_System_Com_StructuredStorage","Win32_System_Variant","Win32_System_SystemInformation"

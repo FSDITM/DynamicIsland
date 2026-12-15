@@ -1,7 +1,7 @@
 use crate::{
     create_file, fail,
     frame::{Area, Frame},
-    recognize, record, Event, Payload, Res,
+    recognize, record, Event, Notice, Payload, Res,
 };
 use serde_json::Value;
 use std::{
@@ -17,11 +17,13 @@ use windows::{
         Foundation::*,
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
-        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
 };
 
 type Pos = (i32, i32);
+/// Окно закрывают извне: WM_CLOSE или смена мониторов.
+const CLOSING: u32 = WM_APP + 1;
 const PAPER: u32 = 0xf0ede6;
 const DARK: u32 = 0x100f0d;
 const PALETTE: [u32; 6] = [0xff453a, 0xffd60a, 0x30d158, 0x0a84ff, 0xffffff, 0];
@@ -77,7 +79,7 @@ fn text(dc: HDC, x: i32, y: i32, s: &str, size: i32, c: u32) {
 unsafe extern "system" fn proc_window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE | WM_DISPLAYCHANGE => {
-            PostQuitMessage(0);
+            let _ = PostMessageW(Some(hwnd), CLOSING, WPARAM(0), LPARAM(0));
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -141,8 +143,7 @@ impl Window {
                 }
                 match m.message {
                     WM_TIMER => continue,
-                    WM_RBUTTONDOWN => return None,
-                    WM_KEYDOWN if m.wParam.0 == 27 => return None,
+                    WM_RBUTTONDOWN | CLOSING => return Some(m),
                     WM_KEYDOWN => {
                         let _ = TranslateMessage(&m);
                         return Some(m);
@@ -334,6 +335,8 @@ fn region(img: &Frame, area: Area, tool: &str, stop: &AtomicBool) -> Res<Option<
             cursor = (x.clamp(0, area.w), y.clamp(0, area.h));
         }
         match m.message {
+            WM_RBUTTONDOWN | CLOSING => return Ok(None),
+            WM_KEYDOWN if m.wParam.0 == 27 => return Ok(None),
             WM_LBUTTONDOWN if tool == "color" => {
                 return Ok(Some(Area {
                     x: cursor.0.min(view.w - 1),
@@ -371,7 +374,11 @@ pub(crate) fn select(
     img.capture(area, false)?;
     if tool == "qr" {
         if let Some(s) = recognize::qr(&img) {
-            let _ = events.send(Event::Copy(Payload::Text(s), "QR-код скопирован".into()));
+            let notice = Notice {
+                open: link(&s),
+                text: "QR-код скопирован".into(),
+            };
+            let _ = events.send(Event::Copy(Payload::Text(s), notice));
             return Ok(());
         }
     }
@@ -404,9 +411,22 @@ pub(crate) fn select(
     if output.is_empty() {
         return Err("Текст не найден".into());
     }
-    let title = format!("Скопировано символов · {}", output.chars().count());
-    let _ = events.send(Event::Copy(Payload::Text(output), title));
+    let notice = Notice {
+        open: (tool == "qr").then(|| link(&output)).flatten(),
+        text: format!("Скопировано символов · {}", output.chars().count()),
+    };
+    let _ = events.send(Event::Copy(Payload::Text(output), notice));
     Ok(())
+}
+
+/// Открывать из QR разрешаем только https-ссылку без пробелов и служебных знаков.
+fn link(s: &str) -> Option<String> {
+    let s = s.trim();
+    (s.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        && s.len() > 8
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control()))
+    .then(|| s.to_string())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -512,23 +532,39 @@ fn export(img: &Frame, cfg: &Value, events: &Sender<Event>, copy: bool, save: bo
         .write_to(&mut png, image::ImageFormat::Png)
         .map_err(fail)?;
     let bytes = png.into_inner();
+    let mut saved = None;
     if save {
         let (path, mut file) = create_file(cfg, "png")?;
         file.write_all(&bytes)
             .and_then(|_| file.sync_all())
             .map_err(fail)?;
-        let _ = events.send(Event::Message(format!(
-            "Снимок сохранён · {}",
-            path.display()
-        )));
+        saved = Some(path.display().to_string());
+        let _ = events.send(Event::Notice(Notice {
+            text: format!("Снимок сохранён · {}", path.display()),
+            open: saved.clone(),
+        }));
     }
     if copy {
         let _ = events.send(Event::Copy(
             Payload::Image(bytes, img.w as u32, img.h as u32),
-            "Снимок скопирован".into(),
+            Notice {
+                text: "Снимок скопирован".into(),
+                open: saved,
+            },
         ));
     }
     Ok(())
+}
+fn confirm(owner: HWND) -> bool {
+    unsafe {
+        let _ = ReleaseCapture();
+        MessageBoxW(
+            Some(owner),
+            w!("Закрыть без сохранения? Разметка будет потеряна."),
+            w!("DynamicIsland"),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST,
+        ) == IDYES
+    }
 }
 fn edit(img: Frame, abs: Area, cfg: &Value, events: &Sender<Event>, stop: &AtomicBool) -> Res<()> {
     let center = POINT {
@@ -548,9 +584,27 @@ fn edit(img: Frame, abs: Area, cfg: &Value, events: &Sender<Event>, stop: &Atomi
         .map_err(fail)?;
     }
     let r = info.rcWork;
-    let width = (img.w + 24).max(940).min(r.right - r.left - 16);
-    let height = (img.h + 114).min(r.bottom - r.top - 16);
-    if width < 520 || height < 110 {
+    let (mut dpi, mut other) = (96, 96);
+    unsafe {
+        let monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut other);
+    }
+    // 620 — ширина панели вместе с надписью о состоянии.
+    let k = (dpi as f32 / 96.)
+        .min((r.right - r.left - 16) as f32 / 620.)
+        .max(1.);
+    let p = |v: i32| (v as f32 * k).round() as i32;
+    let area = |x, y, w, h| Area {
+        x: p(x),
+        y: p(y),
+        w: p(w),
+        h: p(h),
+    };
+    let width = (img.w + p(24)).max(p(940)).min(r.right - r.left - 16);
+    let height = (img.h + p(114)).min(r.bottom - r.top - 16);
+    // Ширина панели в единицах 96 DPI.
+    let panel = (width as f32 / k) as i32;
+    if width < p(520) || height < p(110) {
         return Err("Мало места для редактирования".into());
     }
     let window = Window::open(Area {
@@ -560,13 +614,13 @@ fn edit(img: Frame, abs: Area, cfg: &Value, events: &Sender<Event>, stop: &Atomi
         h: height,
     })?;
     let buffer = Frame::new(width, height)?;
-    let scale = ((width - 24) as f64 / img.w as f64)
-        .min((height - 110) as f64 / img.h as f64)
+    let scale = ((width - p(24)) as f64 / img.w as f64)
+        .min((height - p(110)) as f64 / img.h as f64)
         .min(1.);
     let w = (img.w as f64 * scale).round().max(1.) as i32;
     let h = (img.h as f64 * scale).round().max(1.) as i32;
     let ox = (width - w) / 2;
-    let oy = 98;
+    let oy = p(98);
     let mut tool = 0usize;
     let mut swatch = 0usize;
     let mut marks: Vec<Mark> = vec![];
@@ -628,79 +682,49 @@ fn edit(img: Frame, abs: Area, cfg: &Value, events: &Sender<Event>, stop: &Atomi
             let x = 10 + i as i32 * 84;
             fill(
                 buffer.dc,
-                Area {
-                    x,
-                    y: 10,
-                    w: 80,
-                    h: 32,
-                },
+                area(x, 10, 80, 32),
                 if tool == i { PAPER } else { 0x282728 },
                 false,
             );
             text(
                 buffer.dc,
-                x + 9,
-                16,
+                p(x + 9),
+                p(16),
                 s,
-                16,
+                p(16),
                 if tool == i { DARK } else { PAPER },
             );
         }
         for (i, c) in PALETTE.iter().enumerate() {
             let x = 12 + i as i32 * 32;
-            fill(
-                buffer.dc,
-                Area {
-                    x,
-                    y: 56,
-                    w: 26,
-                    h: 26,
-                },
-                *c,
-                false,
-            );
+            fill(buffer.dc, area(x, 56, 26, 26), *c, false);
             if i == swatch {
-                fill(
-                    buffer.dc,
-                    Area {
-                        x: x - 2,
-                        y: 54,
-                        w: 30,
-                        h: 30,
-                    },
-                    PAPER,
-                    true,
-                )
+                fill(buffer.dc, area(x - 2, 54, 30, 30), PAPER, true)
             }
         }
         for (i, s) in ["Отмена", "Копировать", "Сохранить", "Готово"]
             .iter()
             .enumerate()
         {
-            let step = ((width - 216) / 4).min(108);
+            let step = ((panel - 216) / 4).min(108);
             let x = 206 + i as i32 * step;
             fill(
                 buffer.dc,
-                Area {
-                    x,
-                    y: 52,
-                    w: step - 4,
-                    h: 34,
-                },
+                area(x, 52, step - 4, 34),
                 if i == 3 { PAPER } else { 0x282728 },
                 false,
             );
             text(
                 buffer.dc,
-                x + 6,
-                60,
+                p(x + 6),
+                p(60),
                 s,
-                if step < 96 { 12 } else { 16 },
+                p(if step < 96 { 12 } else { 16 }),
                 if i == 3 { DARK } else { PAPER },
             );
         }
-        text(buffer.dc, width - 58, 16, "Esc", 16, PAPER);
-        text(buffer.dc, 436, 16, &status, 16, 0xff756a);
+        text(buffer.dc, p(panel - 58), p(16), "Esc", p(16), PAPER);
+        text(buffer.dc, p(436), p(16), &status, p(16), 0xff756a);
         unsafe {
             SetStretchBltMode(buffer.dc, HALFTONE);
             StretchBlt(
@@ -729,7 +753,19 @@ fn edit(img: Frame, abs: Area, cfg: &Value, events: &Sender<Event>, stop: &Atomi
             ((y - oy) as f64 / scale).round().clamp(0., img.h as f64) as i32,
         );
         let mut action = None;
+        let mut close = false;
+        // Координаты панели в единицах 96 DPI.
+        let (tx, ty) = ((x as f32 / k) as i32, (y as f32 / k) as i32);
         match m.message {
+            CLOSING | WM_RBUTTONDOWN => close = true,
+            WM_KEYDOWN if m.wParam.0 == 27 => {
+                // При наборе подписи Esc отменяет только её.
+                if current.as_ref().is_some_and(|v| v.tool == Tool::Text) {
+                    current = None;
+                } else {
+                    close = true;
+                }
+            }
             WM_KEYDOWN if m.wParam.0 == 90 && unsafe { GetKeyState(17) } < 0 => action = Some(0),
             WM_KEYDOWN if m.wParam.0 == 13 => {
                 if let Some(mark) = current.take() {
@@ -757,19 +793,19 @@ fn edit(img: Frame, abs: Area, cfg: &Value, events: &Sender<Event>, stop: &Atomi
                     marks.push(mark);
                     rebuild = true
                 }
-                if (10..42).contains(&y) {
-                    if (10..430).contains(&x) {
-                        tool = ((x - 10) / 84) as usize
+                if (10..42).contains(&ty) {
+                    if (10..430).contains(&tx) {
+                        tool = ((tx - 10) / 84) as usize
                     }
-                    if x >= width - 62 {
-                        return Ok(());
+                    if tx >= panel - 62 {
+                        close = true;
                     }
-                } else if (52..86).contains(&y) {
-                    if (12..204).contains(&x) {
-                        swatch = ((x - 12) / 32) as usize
+                } else if (52..86).contains(&ty) {
+                    if (12..204).contains(&tx) {
+                        swatch = ((tx - 12) / 32) as usize
                     }
-                    if x >= 206 {
-                        let index = (x - 206) / ((width - 216) / 4).min(108);
+                    if tx >= 206 {
+                        let index = (tx - 206) / ((panel - 216) / 4).min(108);
                         if index < 4 {
                             action = Some(index)
                         }
@@ -807,6 +843,14 @@ fn edit(img: Frame, abs: Area, cfg: &Value, events: &Sender<Event>, stop: &Atomi
                 }
             }
             _ => {}
+        }
+        if close {
+            let labelled = current
+                .as_ref()
+                .is_some_and(|v| v.tool == Tool::Text && !v.label.is_empty());
+            if (marks.is_empty() && !labelled) || confirm(window.0) {
+                return Ok(());
+            }
         }
         if let Some(a) = action {
             if a == 0 {

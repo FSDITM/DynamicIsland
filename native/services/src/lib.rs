@@ -1,5 +1,6 @@
 //! Фоновые службы. Вызовы Windows, чтение файлов и HTTP выполняются вне отрисовки.
 mod events;
+mod load;
 mod media;
 mod notifications;
 mod online;
@@ -23,6 +24,42 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+}
+
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct HourWx {
+    pub time: String,
+    pub temp: i32,
+    pub code: i32,
+    pub precip: f32,
+}
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct DayWx {
+    pub name: String,
+    pub min: i32,
+    pub max: i32,
+    pub code: i32,
+}
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Wx {
+    pub code: i32,
+    pub is_day: bool,
+    pub feels: i32,
+    pub wind: f32,
+    pub wind_dir: f32,
+    pub humidity: f32,
+    pub dew: i32,
+    pub pressure_mmhg: f32,
+    pub pressure_trend: i8,
+    pub uv: f32,
+    pub uv_tomorrow: f32,
+    pub sunrise: String,
+    pub sunset: String,
+    pub sun_progress: f32,
+    pub precip_day: f32,
+    pub hourly: Vec<HourWx>,
+    pub daily: Vec<DayWx>,
+    pub hint: String,
 }
 
 #[derive(Clone, Default)]
@@ -52,6 +89,9 @@ pub struct State {
     pub hours: Vec<String>,
     pub days: Vec<String>,
     pub temp: String,
+    pub cpu: f32,
+    pub ram: f32,
+    pub wx: Option<Wx>,
     base: f32,
     stamp: Option<Instant>,
     start: i64,
@@ -96,6 +136,8 @@ pub struct Card {
     pub image: Option<Arc<Image>>,
     pub seconds: f32,
     pub file: Option<std::path::PathBuf>,
+    pub click: Option<String>,
+    pub buttons: Vec<(String, String)>,
 }
 
 struct Shared {
@@ -104,6 +146,8 @@ struct Shared {
     cards: Mutex<VecDeque<Card>>,
     wake: Box<dyn Fn() + Send + Sync>,
     quit: AtomicBool,
+    // true — баннеры возвращены для выхода, больше их не прятать.
+    banners: Mutex<bool>,
 }
 type Hub = Arc<Shared>;
 impl Shared {
@@ -178,6 +222,8 @@ pub struct Services {
     hub: Hub,
     media: Tx,
     controls: Tx,
+    // Bluetooth, радио и VPN: долгие вызовы не должны задерживать громкость.
+    radio: Tx,
     weather: Tx,
     other: Vec<Tx>,
     banners: Option<std::thread::JoinHandle<()>>,
@@ -210,11 +256,13 @@ impl Services {
             cards: Mutex::default(),
             wake: Box::new(wake),
             quit: AtomicBool::new(false),
+            banners: Mutex::new(false),
         });
         let lyrics = worker(&hub, "lyrics", online::lyrics).0;
         let l = lyrics.clone();
         let media = worker(&hub, "media", move |h, r, t| media::run(h, r, t, l)).0;
         let controls = worker(&hub, "controls", system::controls).0;
+        let radio = worker(&hub, "radio", system::radio).0;
         let weather = worker(&hub, "weather", online::weather).0;
         let (notify, banners) = worker(&hub, "notifications", notifications::run);
         let other = vec![
@@ -223,11 +271,13 @@ impl Services {
             worker(&hub, "vpn", system::vpn).0,
             worker(&hub, "events", events::run).0,
             worker(&hub, "obs", events::obs).0,
+            worker(&hub, "load", load::run).0,
         ];
         Self {
             hub,
             media,
             controls,
+            radio,
             weather,
             other,
             banners: Some(banners),
@@ -270,18 +320,31 @@ impl Services {
             "wheel" => (&self.controls, "wheel"),
             "mic" => (&self.controls, "mic"),
             "mute" => (&self.controls, "mute"),
-            "wifi" => (&self.controls, "wifi"),
-            "bluetooth" => (&self.controls, "bluetooth"),
+            "wifi" => (&self.radio, "wifi"),
+            "bluetooth" => (&self.radio, "bluetooth"),
             "theme" => (&self.controls, "theme"),
-            "vpn" => (&self.controls, "vpn"),
+            "vpn" => (&self.radio, "vpn"),
             "lock" => (&self.controls, "lock"),
             "sleep" => (&self.controls, "sleep"),
             "restart" => (&self.controls, "restart"),
             "shutdown" => (&self.controls, "shutdown"),
-            "controls" => (&self.controls, "controls"),
+            "controls" => {
+                let _ = self.radio.send(Cmd::Action("controls", amount));
+                (&self.controls, "controls")
+            }
             _ => return,
         };
         let _ = target.send(Cmd::Action(k, amount));
+    }
+    /// Перечитывает тему, громкость, микрофон и радио; не блокирует.
+    pub fn refresh_system(&self) {
+        for t in [&self.controls, &self.radio] {
+            let _ = t.send(Cmd::Action("sync", 0.));
+        }
+    }
+    /// Возвращает баннеры из вызывающего потока; после этого они больше не скрываются.
+    pub fn restore_banners_now(&self) {
+        notifications::restore_banners(&self.hub);
     }
     pub fn snapshot(&self) -> State {
         self.hub.state.lock().unwrap().clone()
@@ -296,7 +359,7 @@ impl Drop for Services {
         for t in self
             .other
             .iter()
-            .chain([&self.media, &self.controls, &self.weather])
+            .chain([&self.media, &self.controls, &self.radio, &self.weather])
         {
             let _ = t.send(Cmd::Stop);
         }
@@ -305,10 +368,11 @@ impl Drop for Services {
             for _ in 0..50 {
                 if t.is_finished() {
                     let _ = t.join();
-                    break;
+                    return;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
+            self.restore_banners_now();
         }
     }
 }

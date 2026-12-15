@@ -37,7 +37,7 @@ pub enum Event {
         timer: bool,
     },
     Copy(String),
-    Paste(usize),
+    Paste(u64),
     Action(String),
     City(String),
 }
@@ -220,7 +220,7 @@ impl Tools {
             Err(e) => Event::Toast(e),
         })
     }
-    pub fn command(&self, prefill: &str, settings: &serde_json::Value, clips: Vec<String>) {
+    pub fn command(&self, prefill: &str, settings: &serde_json::Value, clips: Vec<(u64, String)>) {
         let prev = self
             .0
             .command

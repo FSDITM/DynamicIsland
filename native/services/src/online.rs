@@ -1,5 +1,5 @@
 use super::*;
-use chrono::NaiveDateTime;
+use chrono::{Datelike, NaiveDateTime};
 use std::ptr::{null, null_mut};
 use windows::{
     core::{w, HSTRING, PCWSTR},
@@ -118,6 +118,8 @@ fn parse_lrc(text: &str) -> Vec<(f32, String)> {
 pub(super) fn lyrics(h: Hub, rx: Rx, _: Tx) {
     let mut failed = None;
     let mut retry = false;
+    // Ключ (с длительностью), для которого получен текущий текст.
+    let mut done = None;
     while !h.stopped() {
         if retry {
             if let Ok(Cmd::Stop) = rx.recv_timeout(Duration::from_secs(30)) {
@@ -134,10 +136,14 @@ pub(super) fn lyrics(h: Hub, rx: Rx, _: Tx) {
         }
         let key = {
             let s = h.state.lock().unwrap();
-            if !s.playing || !s.lines.is_empty() {
+            if !s.playing {
                 continue;
             }
-            (s.artist.clone(), s.title.clone(), s.duration as u32)
+            let key = (s.artist.clone(), s.title.clone(), s.duration as u32);
+            if !s.lines.is_empty() && done.as_ref() == Some(&key) {
+                continue;
+            }
+            key
         };
         if key.1.is_empty() {
             continue;
@@ -163,8 +169,12 @@ pub(super) fn lyrics(h: Hub, rx: Rx, _: Tx) {
                 }
             });
             failed = None;
+            done = Some(key);
         }
     }
+}
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs((30u64 << failures.saturating_sub(1).min(6)).min(1800))
 }
 fn describe(code: u64) -> &'static str {
     match code {
@@ -200,6 +210,37 @@ struct Forecast {
     hours: Vec<String>,
     days: Vec<String>,
     warning: Option<(String, String)>,
+    wx: Wx,
+}
+fn trend(delta_hpa: f32) -> i8 {
+    // За 3 часа: больше 1 гПа — заметное изменение.
+    if delta_hpa > 1. {
+        1
+    } else if delta_hpa < -1. {
+        -1
+    } else {
+        0
+    }
+}
+fn hint(hours: &[HourWx], code: u64) -> String {
+    let kind = |c: i32| match c {
+        71..=77 | 85 | 86 => "Снег",
+        95..=99 => "Гроза",
+        _ => "Дождь",
+    };
+    if code >= 51 {
+        let first = hours.iter().find(|h| h.code < 51);
+        return first
+            .map(|h| format!("{} закончится к {}", kind(code as i32), h.time))
+            .unwrap_or_default();
+    }
+    hours
+        .iter()
+        .skip(1)
+        .take(6)
+        .find(|h| h.code >= 51 && h.precip >= 50.)
+        .map(|h| format!("{} начнётся в {}", kind(h.code), h.time))
+        .unwrap_or_default()
 }
 fn forecast(d: &Value) -> Option<Forecast> {
     let now = &d["current"];
@@ -216,6 +257,19 @@ fn forecast(d: &Value) -> Option<Forecast> {
         temp: temp(now["temperature_2m"].as_f64()?),
         ..Default::default()
     };
+    let hpa = |v: &Value| v.as_f64().map(|p| (p * 0.750062) as f32);
+    result.wx = Wx {
+        code: code as i32,
+        is_day: now["is_day"].as_i64().unwrap_or(1) != 0,
+        feels: now["apparent_temperature"].as_f64()?.round() as i32,
+        wind: now["wind_speed_10m"].as_f64()? as f32,
+        wind_dir: now["wind_direction_10m"].as_f64().unwrap_or(0.) as f32,
+        humidity: now["relative_humidity_2m"].as_f64().unwrap_or(0.) as f32,
+        dew: now["dew_point_2m"].as_f64().unwrap_or(0.).round() as i32,
+        pressure_mmhg: hpa(&now["pressure_msl"]).unwrap_or(0.),
+        ..Default::default()
+    };
+    let mut cur = None;
     let h = &d["hourly"];
     for (i, t) in h["time"].as_array()?.iter().enumerate() {
         let Some(time) = parse(t) else { continue };
@@ -231,6 +285,25 @@ fn forecast(d: &Value) -> Option<Forecast> {
         };
         let chance = h["precipitation_probability"][i].as_u64().unwrap_or(0);
         let hm = time.format("%H:%M");
+        if cur.is_none() {
+            cur = Some(i);
+            result.wx.uv = h["uv_index"][i].as_f64().unwrap_or(0.) as f32;
+            if let (Some(a), Some(b)) = (
+                hpa(&h["pressure_msl"][i]),
+                hpa(&h["pressure_msl"][i.saturating_sub(3)]).filter(|_| i >= 3),
+            ) {
+                // Меньше 3 часов истории (начало суток) — смотрим вперёд.
+                result.wx.pressure_trend = trend(a - b);
+            } else if let (Some(a), Some(b)) = (hpa(&h["pressure_msl"][i]), hpa(&h["pressure_msl"][i + 3])) {
+                result.wx.pressure_trend = trend(b - a);
+            }
+        }
+        result.wx.hourly.push(HourWx {
+            time: hm.to_string(),
+            temp: v.round() as i32,
+            code: c as i32,
+            precip: chance as f32,
+        });
         result
             .hours
             .push(format!("{hm}  {}  {}", temp(v), describe(c)));
@@ -254,9 +327,37 @@ fn forecast(d: &Value) -> Option<Forecast> {
             break;
         }
     }
+    result.wx.hint = hint(&result.wx.hourly, code);
     let days = &d["daily"];
+    result.wx.precip_day = days["precipitation_sum"][0].as_f64().unwrap_or(0.) as f32;
+    result.wx.uv_tomorrow = days["uv_index_max"][1].as_f64().unwrap_or(0.) as f32;
+    let sun = |k: &str| {
+        days[k][0]
+            .as_str()
+            .and_then(|v| NaiveDateTime::parse_from_str(v, "%Y-%m-%dT%H:%M").ok())
+    };
+    if let (Some(rise), Some(set)) = (sun("sunrise"), sun("sunset")) {
+        result.wx.sunrise = rise.format("%H:%M").to_string();
+        result.wx.sunset = set.format("%H:%M").to_string();
+        let span = (set - rise).num_seconds() as f32;
+        if span > 0. {
+            result.wx.sun_progress = (city_time - rise).num_seconds() as f32 / span;
+        }
+    }
     for (i, date) in days["time"].as_array()?.iter().take(7).enumerate() {
         let date = chrono::NaiveDate::parse_from_str(date.as_str()?, "%Y-%m-%d").ok()?;
+        let (lo, hi) = (
+            days["temperature_2m_min"][i].as_f64()?,
+            days["temperature_2m_max"][i].as_f64()?,
+        );
+        result.wx.daily.push(DayWx {
+            name: ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+                [date.weekday().num_days_from_monday() as usize]
+                .into(),
+            min: lo.round() as i32,
+            max: hi.round() as i32,
+            code: days["weather_code"][i].as_u64()? as i32,
+        });
         result.days.push(format!(
             "{}   {} / {}   {}",
             date.format("%d.%m"),
@@ -290,6 +391,7 @@ fn lookup(name: &str) -> Option<(String, f64, f64)> {
 pub(super) fn weather(h: Hub, rx: Rx, _: Tx) {
     let mut location: Option<(String, (String, f64, f64))> = None;
     let mut last_warning = None;
+    let mut failures = 0u32;
     while !h.stopped() {
         // Несколько запросов за время загрузки сводим к одному с новыми настройками.
         while let Ok(cmd) = rx.try_recv() {
@@ -301,12 +403,14 @@ pub(super) fn weather(h: Hub, rx: Rx, _: Tx) {
         let name = cfg["weatherCity"].as_str().unwrap_or("").trim();
         let fahrenheit = cfg["fahrenheit"] == true;
         if name.is_empty() {
+            failures = 0;
             h.update(|s| {
                 s.city.clear();
                 s.weather.clear();
                 s.hours.clear();
                 s.days.clear();
                 s.temp.clear();
+                s.wx = None;
             });
         } else {
             if location.as_ref().map(|l| l.0.as_str()) != Some(name) {
@@ -316,6 +420,7 @@ pub(super) fn weather(h: Hub, rx: Rx, _: Tx) {
                     s.temp.clear();
                     s.days.clear();
                     s.hours.clear();
+                    s.wx = None;
                 });
                 location = lookup(name).map(|p| (name.to_string(), p));
             }
@@ -330,9 +435,11 @@ pub(super) fn weather(h: Hub, rx: Rx, _: Tx) {
                 };
                 let path = format!(
                     "/v1/forecast?latitude={lat}&longitude={lon}\
-                    &current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,is_day\
-                    &hourly=temperature_2m,weather_code,precipitation_probability\
-                    &daily=weather_code,temperature_2m_max,temperature_2m_min\
+                    &current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,is_day,\
+                    wind_direction_10m,relative_humidity_2m,dew_point_2m,pressure_msl\
+                    &hourly=temperature_2m,weather_code,precipitation_probability,pressure_msl,uv_index\
+                    &daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,\
+                    uv_index_max,precipitation_sum\
                     &timezone=auto&forecast_days=7&wind_speed_unit=ms{unit}"
                 );
                 forecast(&get("api.open-meteo.com", &path)?)
@@ -342,6 +449,7 @@ pub(super) fn weather(h: Hub, rx: Rx, _: Tx) {
                 continue;
             }
             if let (Some((_, (city, _, _))), Some(f)) = (&location, result) {
+                failures = 0;
                 if let Some((time, warning)) = f.warning {
                     let k = (city.clone(), time);
                     if h.enabled("rainWarning") && last_warning.as_ref() != Some(&k) {
@@ -354,22 +462,29 @@ pub(super) fn weather(h: Hub, rx: Rx, _: Tx) {
                     s.temp = f.temp;
                     s.weather = f.current;
                     s.hours = f.hours;
-                    s.days = f.days
+                    s.days = f.days;
+                    s.wx = Some(f.wx);
                 });
             } else {
+                failures = failures.saturating_add(1);
                 h.update(|s| {
                     s.weather = "Город не найден или нет сети".into();
                     s.temp.clear();
                     s.days.clear();
-                    s.hours.clear()
+                    s.hours.clear();
+                    s.wx = None;
                 });
             }
         }
         let message = if name.is_empty() {
             rx.recv().unwrap_or(Cmd::Stop)
         } else {
-            rx.recv_timeout(Duration::from_secs(1800))
-                .unwrap_or(Cmd::Refresh)
+            let wait = if failures == 0 {
+                Duration::from_secs(1800)
+            } else {
+                retry_delay(failures)
+            };
+            rx.recv_timeout(wait).unwrap_or(Cmd::Refresh)
         };
         if matches!(message, Cmd::Stop) {
             break;
@@ -387,6 +502,13 @@ mod tests {
         );
     }
     #[test]
+    fn retry_backoff() {
+        assert_eq!(
+            [1, 2, 3, 99].map(|n| retry_delay(n).as_secs()),
+            [30, 60, 120, 1800]
+        );
+    }
+    #[test]
     fn local_forecast() {
         let data = serde_json::json!({"current":{"time":"2026-03-15T12:15","temperature_2m":1,"apparent_temperature":-2,"wind_speed_10m":1.5,"weather_code":0},
  "hourly":{"time":["2026-03-15T09:00","2026-03-15T13:00"],"temperature_2m":[1,2],"weather_code":[0,61],"precipitation_probability":[0,75]},"daily":{"time":[]}});
@@ -394,5 +516,38 @@ mod tests {
         assert_eq!(f.hours.len(), 1);
         assert!(f.warning.unwrap().1.contains("13:00"));
         assert!(forecast(&Value::Null).is_none());
+    }
+    #[test]
+    fn detailed_forecast() {
+        let data = serde_json::json!({
+ "current":{"time":"2026-03-15T12:15","temperature_2m":1.2,"apparent_temperature":-2.4,"wind_speed_10m":3.5,"weather_code":71,"is_day":1,
+  "wind_direction_10m":270,"relative_humidity_2m":80,"dew_point_2m":-1.6,"pressure_msl":1013.25},
+ "hourly":{"time":["2026-03-15T09:00","2026-03-15T10:00","2026-03-15T11:00","2026-03-15T12:00","2026-03-15T13:00","2026-03-15T14:00"],
+  "temperature_2m":[0,0,1,1.4,2,3],"weather_code":[0,0,71,71,3,61],"precipitation_probability":[0,0,60,70,10,80],
+  "pressure_msl":[1020,1019,1018,1016,1015,1014],"uv_index":[0,0,0,1.5,1,1]},
+ "daily":{"time":["2026-03-15","2026-03-16"],"weather_code":[71,3],"temperature_2m_max":[3.4,5],"temperature_2m_min":[-3.6,0],
+  "sunrise":["2026-03-15T06:00","2026-03-16T06:00"],"sunset":["2026-03-15T18:00","2026-03-16T18:00"],
+  "uv_index_max":[2.5,4.0],"precipitation_sum":[1.2,0]}});
+        let f = forecast(&data).unwrap();
+        let w = f.wx;
+        assert_eq!((w.code, w.is_day, w.feels, w.dew), (71, true, -2, -2));
+        assert_eq!((w.wind, w.wind_dir, w.humidity), (3.5, 270., 80.));
+        assert!((w.pressure_mmhg - 760.0).abs() < 0.1);
+        assert_eq!(w.pressure_trend, -1);
+        assert_eq!((w.uv, w.uv_tomorrow, w.precip_day), (1.5, 4., 1.2));
+        assert_eq!((w.sunrise.as_str(), w.sunset.as_str()), ("06:00", "18:00"));
+        assert!((w.sun_progress - 0.5208).abs() < 0.01);
+        assert_eq!(w.hourly.len(), 3);
+        assert_eq!(w.hourly[0], HourWx { time: "12:00".into(), temp: 1, code: 71, precip: 70. });
+        assert_eq!(w.daily.len(), 2);
+        assert_eq!(w.daily[0], DayWx { name: "вс".into(), min: -4, max: 3, code: 71 });
+        assert_eq!(w.hint, "Снег закончится к 13:00");
+    }
+    #[test]
+    fn rain_start_hint() {
+        let h = |t: &str, code, precip| HourWx { time: t.into(), temp: 0, code, precip };
+        let hours = [h("12:00", 3, 0.), h("13:00", 3, 10.), h("14:00", 61, 80.)];
+        assert_eq!(hint(&hours, 3), "Дождь начнётся в 14:00");
+        assert_eq!(hint(&hours[..2], 3), "");
     }
 }

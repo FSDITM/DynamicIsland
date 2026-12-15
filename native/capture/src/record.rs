@@ -1,7 +1,7 @@
 use crate::{
     create_file, fail,
     frame::{Area, Frame},
-    Event, Res,
+    Event, Notice, Res,
 };
 use image::codecs::gif::{GifEncoder, Repeat};
 use serde_json::Value;
@@ -85,6 +85,12 @@ impl Mp4 {
     }
 }
 
+/// GIF считает в сотых долях секунды: округляем метки времени, чтобы не копить сдвиг.
+fn delay(from: Duration, to: Duration) -> Duration {
+    let tick = |d: Duration| (d.as_millis() as u64 + 5) / 10;
+    Duration::from_millis(tick(to).saturating_sub(tick(from)).max(2) * 10)
+}
+
 fn gif_frame(img: image::RgbaImage, delay: Duration) -> image::Frame {
     let (w, h) = img.dimensions();
     let ratio = (w as f32 / 800.).max(h as f32 / 1000.).max(1.);
@@ -127,6 +133,7 @@ pub(crate) fn run(
     };
     let quality = cfg["recordHighQuality"].as_bool().unwrap_or(false);
     let (path, file) = create_file(cfg, if gif { "gif" } else { "mp4" })?;
+    let mut empty = false;
     let result = (|| -> Res<()> {
         let mut gif_writer = None;
         let mut mp4 = None;
@@ -144,33 +151,51 @@ pub(crate) fn run(
         let _ = events.send(Event::Started(start));
         let mut next = Duration::ZERO;
         let mut count = 0;
+        // Задержка кадра GIF известна только после прихода следующего.
+        let mut held: Option<(image::RgbaImage, Duration)> = None;
+        let mut failure = None;
         while !stop.load(Ordering::Acquire) && (!gif || start.elapsed() < Duration::from_secs(60)) {
             std::thread::sleep(next.saturating_sub(start.elapsed()));
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            image.capture(area, true)?;
+            let captured = image.capture(area, true);
             let elapsed = start.elapsed();
+            next = (next + interval).max(elapsed);
+            // Неудачный кадр (смена экрана, запрос прав) пропускаем.
+            if let Err(e) = captured {
+                failure = Some(e);
+                continue;
+            }
             if let Some(writer) = &mut gif_writer {
-                let delay = if count % 3 == 1 { 90 } else { 80 };
-                writer
-                    .encode_frame(gif_frame(image.rgba(), Duration::from_millis(delay)))
-                    .map_err(fail)?;
+                if let Some((frame, at)) = held.replace((image.rgba(), elapsed)) {
+                    if let Err(e) = writer.encode_frame(gif_frame(frame, delay(at, elapsed))) {
+                        failure = Some(fail(e));
+                        continue;
+                    }
+                }
             }
             if let Some(writer) = &mp4 {
-                writer.write(&image, elapsed, interval).map_err(fail)?
+                if let Err(e) = writer.write(&image, elapsed, interval) {
+                    failure = Some(fail(e));
+                    continue;
+                }
             }
-            next = (next + interval).max(elapsed);
             count += 1;
         }
+        if let (Some(writer), Some((frame, at))) = (&mut gif_writer, held) {
+            writer
+                .encode_frame(gif_frame(frame, delay(at, start.elapsed())))
+                .map_err(fail)?;
+        }
+        let finalized = mp4.map(|writer| unsafe { writer.sink.Finalize() });
+        drop(gif_writer);
         if count == 0 {
-            return Err("Запись отменена".into());
+            empty = true;
+            return Err(failure.unwrap_or_else(|| "Запись отменена".into()));
         }
-        if let Some(writer) = mp4 {
-            unsafe { writer.sink.Finalize() }.map_err(fail)?
-        }
-        if let Some(writer) = gif_writer {
-            drop(writer)
+        if let Some(result) = finalized {
+            result.map_err(fail)?
         }
         std::fs::OpenOptions::new()
             .write(true)
@@ -182,14 +207,14 @@ pub(crate) fn run(
             .map_err(fail)?;
         Ok(())
     })();
-    if result.is_err() && path.metadata().is_ok_and(|m| m.len() == 0) {
+    if result.is_err() && (empty || path.metadata().is_ok_and(|m| m.len() == 0)) {
         let _ = std::fs::remove_file(&path);
     }
     result?;
-    let _ = events.send(Event::Message(format!(
-        "Запись сохранена · {}",
-        path.display()
-    )));
+    let _ = events.send(Event::Notice(Notice {
+        text: format!("Запись сохранена · {}", path.display()),
+        open: Some(path.display().to_string()),
+    }));
     Ok(())
 }
 #[test]
