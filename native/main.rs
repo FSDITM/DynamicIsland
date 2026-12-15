@@ -23,7 +23,7 @@ use std::{
     sync::mpsc::{self, Receiver},
     time::{Duration as D, Instant},
 };
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::rc::{Rc, Weak};
 use ui::{Data, Eyes, View};
 use windows::{
     core::*,
@@ -32,7 +32,7 @@ use windows::{
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
     },
 };
-static SERVICES: AtomicPtr<Services> = AtomicPtr::new(std::ptr::null_mut());
+thread_local! { static SERVICES: std::cell::RefCell<Weak<Services>> = std::cell::RefCell::default(); }
 type Res<T> = std::result::Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -92,7 +92,7 @@ fn run() -> Res<()> {
 
 struct App {
     capture: Capture,
-    services: Services,
+    services: Rc<Services>,
     tools: Tools,
     prefs: Option<Prefs>,
     gpu: Option<Gpu>,
@@ -159,7 +159,7 @@ impl App {
         if cfg.on("showNotifications") {
             di_services::request_notifications()
         }
-        let services = Services::start(cfg.clone(), move || post(addr));
+        let services = Rc::new(Services::start(cfg.clone(), move || post(addr)));
         let (tx, events) = mpsc::channel();
         let tools = Tools::new(move |e| {
             if tx.send(e).is_ok() {
@@ -394,10 +394,10 @@ impl App {
         .iter()
         .any(|k| cfg[*k] != self.cfg[*k])
         {
-            self.rebuild(&cfg)?
-        }
-        if self.gpu.is_none() {
-            self.rebuild(&cfg)?
+            if let Err(e) = self.rebuild(&cfg) {
+                self.retry = Instant::now() + D::from_secs(2);
+                self.toast(e);
+            }
         }
         self.services.configure(cfg.clone());
         self.capture.update(&cfg);
@@ -782,7 +782,7 @@ impl App {
         let mut count = 0u64;
         let mut stats = born;
         let mut system = born;
-        SERVICES.store(&mut self.services, Ordering::Release);
+        SERVICES.with(|slot| slot.replace(Rc::downgrade(&self.services)));
         while !self.quit {
             let mut msg = MSG::default();
             for _ in 0..128 {
@@ -839,7 +839,7 @@ impl App {
                     stats = now;
                 }
             }
-            if self.view.tab == 5 && now >= system {
+            if self.view.tab == 5 && self.mode == Mode::Panel && now >= system {
                 self.services.refresh_system();
                 system = now + D::from_secs(2)
             }
@@ -874,9 +874,7 @@ impl App {
                 self.stage.zone(self.rect).contains(mouse.0, mouse.1) && !pass;
             let auto = self.cfg.on("autoHide");
             if auto {
-                let edge = mouse.1 <= 1.5
-                    && mouse.0 >= self.rect.0 - 20.
-                    && mouse.0 <= self.rect.0 + self.rect.2 + 20.;
+                let edge = at_edge(mouse, self.rect, self.stage.height as f32 / self.stage.scale, self.stage.bottom);
                 if edge {
                     self.edge_since.get_or_insert(now);
                 } else {
@@ -899,6 +897,8 @@ impl App {
                 self.hover = None
             }
             if mouse != previous {
+                self.dirty |= self.notch_style() && !matches!(self.mode, Mode::Hidden|Mode::Notch)
+                    && (Liquid::near(self.rect,mouse)||Liquid::near(self.rect,previous));
                 if let Some((b, s)) = &self.slide {
                     let value = ((mouse.0 - b.0) / b.2).clamp(0., 1.);
                     if s == "seek" {
@@ -1049,7 +1049,7 @@ impl App {
                     self.liquid.outline(self.rect, rad)
                 });
                 active |= liquid && self.liquid.moving;
-                let click_through = pass && mode == Mode::Rest;
+                let click_through = self.cfg.on("passThrough") && matches!(mode, Mode::Rest | Mode::Notch);
                 let shaped = match &outline {
                     Some((shape, _)) if !click_through => self.window.shape_poly(shape, self.stage.scale),
                     _ => self.window.shape(
@@ -1115,7 +1115,7 @@ impl App {
                 MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
-        SERVICES.store(std::ptr::null_mut(), Ordering::Release);
+        SERVICES.with(|slot| slot.replace(Weak::new()));
         Ok(())
     }
 }
@@ -1133,9 +1133,23 @@ fn open(target: &str) {
     }
 }
 fn end_session() {
-    let services = SERVICES.load(Ordering::Acquire);
-    // Тот же поток, что и цикл приложения: сообщение приходит из PeekMessageW.
-    if let Some(s) = unsafe { services.as_ref() } {
+    if let Some(s) = SERVICES.with(|slot| slot.borrow().upgrade()) {
         s.restore_banners_now()
     }
+}
+
+fn at_edge(mouse: (f32,f32), rect: Rect, height: f32, bottom: bool) -> bool {
+    let y = if bottom { height - mouse.1 } else { mouse.1 };
+    (0. ..=1.5).contains(&y) && (rect.0-20. ..=rect.0+rect.2+20.).contains(&mouse.0)
+}
+
+#[test]
+fn edge_respects_monitor_and_anchor(){
+    let r=Rect(100.,0.,250.,38.);
+    assert!(at_edge((150.,0.),r,400.,false));
+    assert!(at_edge((150.,399.),r,400.,true));
+    assert!(!at_edge((150.,0.),r,400.,true));
+    assert!(!at_edge((150.,-1.),r,400.,false));
+    assert!(!at_edge((150.,401.),r,400.,true));
+    assert!(!at_edge((450.,0.),r,400.,false));
 }

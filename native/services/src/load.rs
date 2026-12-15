@@ -34,7 +34,7 @@ pub(super) fn run(h: Hub, rx: Rx, _: Tx) {
         if h.cfg()["showLoad"].as_bool().unwrap_or(false) {
             let now = times();
             let cpu = match (prev, now) {
-                (Some((i0, t0)), Some((i1, t1))) if t1 > t0 => {
+                (Some((i0, t0)), Some((i1, t1))) if t1 > t0 && i1 >= i0 => {
                     (1. - (i1 - i0) as f32 / (t1 - t0) as f32).clamp(0., 1.)
                 }
                 _ => 0.,
@@ -51,7 +51,11 @@ pub(super) fn run(h: Hub, rx: Rx, _: Tx) {
             }
         } else {
             prev = None;
-            if h.state.lock().unwrap().cpu != 0. || h.state.lock().unwrap().ram != 0. {
+            let reset = {
+                let state = h.state.lock().unwrap();
+                state.cpu != 0. || state.ram != 0.
+            };
+            if reset {
                 h.update(|s| {
                     s.cpu = 0.;
                     s.ram = 0.;

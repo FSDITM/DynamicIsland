@@ -166,6 +166,7 @@ dependencies = [
  "base64",
  "chrono",
  "image",
+ "qrcode",
  "rqrr",
  "serde_json",
  "windows",

@@ -23,6 +23,9 @@ impl Default for Liquid {
 }
 impl Liquid {
     /// Всплеск от события: волна по всему краю.
+    pub fn near(r:Rect,cursor:(f32,f32))->bool {
+        cursor.1 > r.1 && cursor.1 < r.1+r.3+90. && cursor.0 > r.0-60. && cursor.0 < r.0+r.2+60.
+    }
     pub fn kick(&mut self) {
         for i in 1..N - 1 {
             self.vel[i] += 70. * (PI * i as f32 / (N - 1) as f32).sin()
@@ -33,10 +36,7 @@ impl Liquid {
     pub fn step(&mut self, dt: f32, r: Rect, cursor: (f32, f32), music: bool, idle: f32, t: f32) {
         let dt = dt.clamp(0.001, 0.033);
         let below = cursor.1 - (r.1 + r.3);
-        let near = below > -r.3
-            && below < 90.
-            && cursor.0 > r.0 - 60.
-            && cursor.0 < r.0 + r.2 + 60.;
+        let near = Self::near(r,cursor);
         let sag = ((idle - IDLE_SAG_SECONDS) / 60.).clamp(0., 1.);
         let mut energy = 0.;
         for i in 0..N {
@@ -63,9 +63,9 @@ impl Liquid {
                 - 14. * self.vel[i];
             self.vel[i] += accel * dt;
             self.pos[i] = (self.pos[i] + self.vel[i] * dt).clamp(-3., 16.);
-            energy += self.vel[i].abs() + (goal - self.pos[i]).abs()
+            energy += self.vel[i].abs() + accel.abs() * 0.01
         }
-        self.moving = music || near || energy > 1.5
+        self.moving = music || energy > 0.25
     }
     fn offset(&self, u: f32) -> f32 {
         let f = u.clamp(0., 1.) * (N - 1) as f32;
@@ -106,6 +106,17 @@ impl Liquid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stationary_pointer_stops_requesting_frames() {
+        let r = Rect(100.,8.,250.,38.);
+        let mut l=Liquid::default();
+        for i in 0..600 {
+            l.step(1./60.,r,(200.,60.),false,400.,i as f32/60.);
+        }
+        assert!(!l.moving);
+        l.step(1./60.,r,(320.,60.),false,400.,10.);
+        assert!(l.moving);
+    }
     #[test]
     fn stays_bounded_and_settles() {
         let r = Rect(100., 8., 250., 38.);
