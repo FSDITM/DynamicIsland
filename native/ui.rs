@@ -96,6 +96,55 @@ fn ago(t: SystemTime) -> String {
         }
     }
 }
+const BATTERY_SPACE: f32 = 28.;
+
+struct StatusRow {
+    inset: f32,
+    gap: f32,
+    icon: bool,
+    chip_room: f32,
+}
+
+impl StatusRow {
+    fn layout(width: f32, clock: f32, chip: f32, label: f32) -> Self {
+        let groups = 1 + usize::from(clock > 0.) + usize::from(chip > 0.);
+        let gaps = (groups - 1) as f32;
+        let free = width - clock - label - chip - BATTERY_SPACE;
+        // Приоритет у часов и заряда. Сначала сжимаем поля, потом скрываем значок.
+        let icon = free >= 22. + gaps * 6.;
+        let reserve = if icon { BATTERY_SPACE } else { 0. };
+        let slack = width - clock - label - chip - reserve;
+        let inset = ((slack - gaps * 9.) / 2.).clamp(11., 16.);
+        let gap = ((slack - 2. * inset) / gaps.max(1.)).clamp(6., 12.);
+        let chip_room = (width - 2. * inset - gaps * gap - clock - label - reserve).max(0.);
+        Self { inset, gap, icon, chip_room }
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn vpn_and_three_digit_battery_fit_narrow_notch() {
+        for label in [24., 32.] {
+            let row = StatusRow::layout(185., 44., 40., label);
+            assert!(row.icon && row.chip_room >= 40.);
+            assert!(row.gap >= 6. && row.inset >= 11.);
+        }
+    }
+
+    #[test]
+    fn long_status_cannot_overlap_clock_or_charge() {
+        for width in [120., 150., 185., 250.] {
+            let row = StatusRow::layout(width, 44., 160., 32.);
+            let occupied = 2. * (row.inset + row.gap) + 44. + 32. + row.chip_room
+                + if row.icon { BATTERY_SPACE } else { 0. };
+            assert!(occupied <= width);
+        }
+    }
+}
+
 fn alpha(color: u32, a: u32) -> u32 {
     color & 0x00ff_ffff | a << 24
 }
@@ -133,32 +182,26 @@ impl Paint<'_> {
     fn outline(&self, r: R, rad: f32, color: u32) {
         self.c.round(self.rect(r), rad, color, 1.)
     }
-    fn battery(&mut self, right: f32, cy: f32, available: f32, percent: u8, charging: bool) -> f32 {
-        let label = format!("{percent}%");
-        let text_width = self.c.measure(&label, 12., false);
+    fn battery(&mut self, right: f32, cy: f32, label: &str, icon: bool, percent: u8, charging: bool) {
         let level = match (charging, percent) {
             (true, _) => GREEN,
             (_, 0..=20) => RED,
             _ => self.fg,
         };
-        let icon = available >= text_width + 29.;
-        if !icon && available < text_width {
-            return right;
-        }
-        let text_right = if icon { right - 29. } else { right };
-        self.text(&label, text_right, cy + 4.3, 12., false, RIGHT,
+        let text_right = if icon { right - BATTERY_SPACE } else { right };
+        self.text(label, text_right, cy + 4.3, 12., false, RIGHT,
             if icon { self.fg } else { level });
         if icon {
-            let x = (right - 23.).round();
-            let y = cy - 5.5;
-            self.outline(R(x + 0.5, y + 0.5, 20., 10.), 3., self.muted);
-            self.fill(R(x + 22., cy - 2., 1.5, 4.), 0.75, self.muted);
+            // Привязка к пикселям нужна и при нечётной ширине чёлки.
+            let x = (self.x + right - 23.).round() - self.x;
+            let y = (self.y + cy - 5.).round() - self.y;
+            self.outline(R(x + 0.5, y + 0.5, 20., 9.), 3., self.muted);
+            self.fill(R(x + 22., y + 3., 1.5, 4.), 0.75, self.muted);
             if percent > 0 {
                 let w = (17. * percent.min(100) as f32 / 100.).max(1.);
-                self.fill(R(x + 2., cy - 3.5, w, 7.), 1.6f32.min(w / 2.), level);
+                self.fill(R(x + 2., y + 2., w, 6.), 1.5f32.min(w / 2.), level);
             }
         }
-        text_right - text_width - 12.
     }
     fn dot(&self, cx: f32, cy: f32, radius: f32, color: u32) {
         self.fill(R(cx - radius, cy - radius, radius * 2., radius * 2.), radius, color)
@@ -418,7 +461,7 @@ impl View {
         }
         c.alpha = cfg.n("opacity") * fade.clamp(0., 1.);
         match d.shape {
-            Some(shape) => c.poly(shape, bg),
+            Some(shape) => c.notch(shape, bg, if light { 0x18281e0a } else { 0x1cffffff }),
             None => c.round(r, rad, bg, 0.),
         }
         if light && d.shape.is_none() {
@@ -589,11 +632,6 @@ impl View {
         }
         if mode == Mode::Rest {
             let base = h / 2. + 5.;
-            let mut left = 16.;
-            if !clock.is_empty() {
-                p.text(&clock, left, base, 15., true, LEFT, fg);
-                left += p.c.measure(&clock, 15., true) + 12.;
-            }
             let playing = cfg.on("showEqualizer") && m.playing;
             let chip = if let Some(t) = self.recording {
                 format!("● {}", time(t.as_secs_f32()))
@@ -606,23 +644,55 @@ impl View {
             } else {
                 String::new()
             };
-            let mut x = w - 16.;
-            if !chip.is_empty() {
+            let vpn = chip == "VPN" || chip.starts_with("VPN ");
+            let bold = !vpn;
+            let cw = if chip.is_empty() { 0. } else { p.c.measure(&chip, 11.5, bold) };
+            let clock_width = if clock.is_empty() { 0. } else { p.c.measure(&clock, 15., true) };
+            let charge = battery.filter(|_| !playing).map(|percent| {
+                let label = format!("{percent}%");
+                let tw = p.c.measure(&label, 12., false);
+                (percent, label, tw, StatusRow::layout(w, clock_width, cw, tw))
+            });
+            let inset = charge.as_ref().map_or(16., |v| v.3.inset);
+            let mut left = inset;
+            if !clock.is_empty() {
+                p.text(&clock, left, base, 15., true, LEFT, fg);
+                left += clock_width + charge.as_ref().map_or(12., |v| v.3.gap);
+            }
+            let mut x = w - inset;
+            let room = if let Some((percent, label, tw, row)) = charge {
+                if x - left >= tw {
+                    p.battery(x, h / 2., &label, row.icon, percent, m.charging);
+                    x -= tw + if row.icon { BATTERY_SPACE } else { 0. };
+                    x -= row.gap;
+                }
+                row.chip_room
+            } else {
+                (x - left - if playing { 34.5 } else { 0. }).max(0.)
+            };
+            if !chip.is_empty() && room >= 8. {
                 let color = if self.recording.is_some() {
                     RED
                 } else if self.timer.is_some() {
                     0xffff9f0a
+                } else if vpn {
+                    if light { 0xff31618c } else { 0xff9ec9f4 }
                 } else {
                     accent
                 };
-                let cw = p.c.measure(&chip, 11.5, true);
-                p.text(&chip, x, h / 2. + 4., 11.5, true, RIGHT, color);
-                if self.recording.is_some() {
-                    p.hit(R(x - cw, 0., cw, h), "cap:record")
-                } else if self.timer.is_some() {
-                    p.hit(R(x - cw, 0., cw, h), "tab4")
+                let width = room.min(cw);
+                let start = x - width;
+                if cw <= room {
+                    p.text(&chip, x, h / 2. + 4., 11.5, bold, RIGHT, color);
+                } else {
+                    p.fit(&chip, start, h / 2. + 4., width, 11.5, bold, color);
                 }
-                x -= cw + 12.;
+                if self.recording.is_some() {
+                    p.hit(R(start, 0., width, h), "cap:record")
+                } else if self.timer.is_some() {
+                    p.hit(R(start, 0., width, h), "tab4")
+                }
+                x = start - 12.;
             }
             if playing {
                 let color = cfg.color("equalizerColor");
@@ -638,9 +708,7 @@ impl View {
                     p.fill(R(start + i as f32 * 6.5, (h - bh) / 2., 3., bh), 1.5, color)
                 }
                 x = start - 12.;
-            } else if let Some(percent) = battery {
-                x = p.battery(x, h / 2., x - left, percent, m.charging);
-            } else if !date.is_empty() && chip.is_empty() || !load.is_empty() && chip.is_empty() {
+            } else if battery.is_none() && chip.is_empty() && (!date.is_empty() || !load.is_empty()) {
                 let text = if load.is_empty() { &date } else { &load };
                 p.text(text, x, base, 12., false, RIGHT, muted);
                 x -= p.c.measure(text, 12., false) + 12.;

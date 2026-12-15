@@ -415,6 +415,12 @@ impl Canvas {
 impl Canvas {
     /// Заливка многоугольника (значки плеера).
     pub fn poly(&self, points: &[(f32, f32)], color: u32) {
+        self.polygon(points, color, None);
+    }
+    pub fn notch(&self, points: &[(f32, f32)], color: u32, edge: u32) {
+        self.polygon(points, color, Some(edge));
+    }
+    fn polygon(&self, points: &[(f32, f32)], color: u32, edge: Option<u32>) {
         unsafe {
             if points.len() < 3 {
                 return;
@@ -431,12 +437,17 @@ impl Canvas {
             for p in &points[1..] {
                 sink.AddLine(at(*p));
             }
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            // Заливка автоматически замыкается. У чёлки верхняя грань остаётся без обводки.
+            sink.EndFigure(if edge.is_some() { D2D1_FIGURE_END_OPEN } else { D2D1_FIGURE_END_CLOSED });
             if sink.Close().is_err() {
                 return;
             }
             self.color(color);
             self.rt.FillGeometry(&path, &self.brush, None);
+            if let Some(edge) = edge {
+                self.color(edge);
+                self.rt.DrawGeometry(&path, &self.brush, 1.5, None);
+            }
         }
     }
     /// Ломаная линия (цветная кромка жидкого острова).

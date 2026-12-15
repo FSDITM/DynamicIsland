@@ -67,6 +67,13 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
     media.bluetooth = Some(true);
     media.wifi = Some(true);
     media.dark = true;
+    let vpn = std::env::var_os("DI_VPN").is_some();
+    if vpn {
+        media.chip = "VPN DE".into();
+        media.charging = true;
+        media.battery = Some(90);
+        cfg["restWidth"] = json!(185);
+    }
     let transition = std::env::var_os("DI_MOTION").is_some();
     if transition {
         cfg["restWidth"] = json!(185);
@@ -103,7 +110,7 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
             8 => match std::env::var("DI_PILL").as_deref() {
                 Ok("Wide") => (Mode::Rest, 340, 38),
                 Ok("Mini") => (Mode::Rest, 400, 46),
-                _ => (Mode::Rest, 250, 38),
+                _ => (Mode::Rest, cfg.n("restWidth") as u32, 38),
             },
             9 => (Mode::Notch, 190, 7),
             _ => (
@@ -135,6 +142,8 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
         } else {
             (mode, w as f32, h as f32, &mut view, (w + 60) * 2, (h + 20) * 2)
         };
+        let scale = if std::env::var_os("DI_NATIVE_SIZE").is_some() { 1 } else { 2 };
+        let (width, height) = (width * scale / 2, height * scale / 2);
         let bm = wic
             .CreateBitmap(
                 width,
@@ -151,8 +160,8 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
                         alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                     },
-                    dpiX: 192.,
-                    dpiY: 192.,
+                    dpiX: 96. * scale as f32,
+                    dpiY: 96. * scale as f32,
                     ..Default::default()
                 },
             )
@@ -165,7 +174,7 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
             b: 0.16,
             a: 1.,
         }));
-        let rect = Rect(width as f32 / 4. - w / 2., if liquid_style { 0. } else { 10. }, w, h);
+        let rect = Rect(width as f32 / (2. * scale as f32) - w / 2., if liquid_style { 0. } else { 10. }, w, h);
         let outline = liquid_style.then(|| liquid::outline(rect, cfg.n("cornerRadius")));
         let data = Data {
             shape: outline.as_deref(),
