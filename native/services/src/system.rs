@@ -565,3 +565,57 @@ pub(super) fn vpn(h: Hub, rx: Rx, tx: Tx) {
         let _ = NetworkInformation::RemoveNetworkStatusChanged(t);
     }
 }
+
+/// Явная проверка кнопок на реальном выходе. Не запускается обычным cargo test.
+#[test]
+#[ignore = "Временно меняет громкость текущего устройства и восстанавливает её"]
+fn local_volume_controls() {
+    struct Restore(IAudioEndpointVolume, f32, windows::core::BOOL);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.0.SetMasterVolumeLevelScalar(self.1, null());
+                let _ = self.0.SetMute(self.2.as_bool(), null());
+            }
+        }
+    }
+    let h = Shared {
+        settings: Mutex::new(serde_json::json!({})),
+        state: Mutex::default(),
+        cards: Mutex::default(),
+        wake: Box::new(|| {}),
+        quit: AtomicBool::new(false),
+        banners: Mutex::new(false),
+    };
+    unsafe {
+        RoInitialize(RO_INIT_MULTITHREADED).unwrap();
+        let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+        let speaker = endpoint(&e, eRender, "", false, &mut vec![]).unwrap();
+        let start = speaker.GetMasterVolumeLevelScalar().unwrap();
+        let muted = speaker.GetMute().unwrap();
+        assert!(!muted.as_bool() && start >= 0.02, "Пропуск, звук выключен или уже на минимуме");
+        let restore = Restore(speaker.clone(), start, muted);
+        let mut last = None;
+        for (command, delta, expected, off) in [
+            ("wheel", -0.02, start - 0.02, false),
+            ("wheel", 0.02, start, false),
+            ("mute", 0., start, true),
+            ("mute", 0., start, false),
+        ] {
+            audio(&h, command, delta).unwrap();
+            let state = h.state.lock().unwrap();
+            println!("{} {:.1}% mute={}", command, state.volume * 100., state.muted);
+            assert!(state.volume_feedback > last);
+            last = state.volume_feedback;
+            assert!((state.volume - expected).abs() < 0.006);
+            assert_eq!(state.muted, off);
+            std::thread::sleep(std::time::Duration::from_millis(180));
+        }
+        drop(restore);
+        assert!((speaker.GetMasterVolumeLevelScalar().unwrap() - start).abs() < 0.001);
+        assert_eq!(speaker.GetMute().unwrap(), muted);
+        drop(speaker);
+        drop(e);
+        RoUninitialize();
+    }
+}

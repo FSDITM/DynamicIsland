@@ -36,6 +36,7 @@ pub struct View {
     pub last_compact: Option<Mode>,
     pub indicator_opacity: f32,
     pub show_volume: bool,
+    pub volume: crate::keyboard::Volume,
     pub retiring: Option<(Card, bool)>,
     pub swap: Option<(Mode, f32)>,
 }
@@ -618,7 +619,7 @@ impl View {
             let opacity = p.c.alpha;
             p.c.alpha *= self.indicator_opacity;
             if self.show_volume {
-                p.level(R(16., 0., r.2 - 32., r.3), m.volume, m.muted);
+                p.level(R(16., 0., r.2 - 32., r.3), m.volume, self.volume.level, m.muted);
             } else if let Some(event) = key {
                 crate::keyboard::draw(p.c, r, cfg, event, &clock, light, false);
             }
@@ -836,7 +837,7 @@ impl View {
                 p.c.alpha *= self.indicator_opacity;
                 let slot = R(w - 16. - room, 4., room, 32.);
                 if self.show_volume {
-                    p.level(slot, m.volume, m.muted);
+                    p.level(slot, m.volume, self.volume.level, m.muted);
                 } else if let Some(event) = key {
                     let slot = p.rect(slot);
                     crate::keyboard::draw(p.c, slot, cfg, event, "", light, true);
@@ -983,7 +984,7 @@ impl View {
                 p.text(&count.to_string(), 50., 14., 11., false, LEFT, muted);
                 if count > 0 {
                     p.button(R(w - 84., 0., 84., 22.), "Очистить", "empty", "", false, false);
-                    p.button(R(w - 214., 0., 122., 22.), "Забрать все", "drag", "\u{E72D}", false, false);
+                    p.button(R(w - 214., 0., 122., 22.), "Тянуть все", "drag", "\u{E896}", false, false);
                 } else {
                     p.text("Полка пуста", 0., 58., 13., true, LEFT, fg);
                     let hint = "Бросьте файлы на островок — он подержит их, пока не понадобятся";
@@ -995,7 +996,7 @@ impl View {
                     let y = 30. + j as f32 * 34.;
                     let row = R(0., y, w - 10., 33.);
                     let over = p.row(row);
-                    p.glyph("\u{E7C3}", 16., y + 18., 15., muted);
+                    p.glyph(if over { "\u{E76F}" } else { "\u{E7C3}" }, 16., y + 18., 15., muted);
                     let name = d.shelf[i].rsplit('\\').next().unwrap_or("");
                     p.fit(name, 36., y + 21., w - 90., 12.5, false, fg);
                     p.hit(row, &format!("drag:{i}"));

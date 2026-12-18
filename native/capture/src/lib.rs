@@ -144,7 +144,7 @@ impl Capture {
         if paths.is_empty() {
             return Err("Файл удалён".into());
         }
-        shelf::drag(&paths).map_err(fail)
+        shelf::drag(self.owner, &paths).map_err(fail)
     }
     pub fn pin(&mut self, id: u64) -> Res<()> {
         self.history.pin(id)

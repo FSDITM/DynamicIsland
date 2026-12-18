@@ -35,14 +35,6 @@ impl Timing {
         )
     }
 
-    pub fn volume(now: Instant, end: Instant, cfg: &Value) -> Self {
-        if now >= end {
-            return Self::default();
-        }
-        // Повторные шаги колеса меняют уровень без мигания.
-        Self::fade(now, end, 1., cfg)
-    }
-
     fn fade(now: Instant, end: Instant, elapsed: f32, cfg: &Value) -> Self {
         let speed = match cfg.str("motionStyle") {
             "None" => {
@@ -62,6 +54,52 @@ impl Timing {
             moving: t < 1.,
             wake: (t >= 1.).then(|| end - Duration::from_secs_f32(0.165 / speed)),
         }
+    }
+}
+
+/// Повторные шаги меняют цель, не сбрасывая появление всей шкалы.
+#[derive(Default)]
+pub struct Volume {
+    last: Option<Instant>,
+    entered: Option<Instant>,
+    from: f32,
+    to: f32,
+    pub level: f32,
+}
+
+impl Volume {
+    pub fn frame(&mut self, now: Instant, stamp: Instant, value: f32, cfg: &Value) -> Timing {
+        let hold = Duration::from_millis(1100);
+        if now >= stamp + hold {
+            return Timing::default();
+        }
+        if self.last != Some(stamp) {
+            if self.last.is_none_or(|last| stamp >= last + hold) {
+                self.entered = Some(stamp);
+                self.level = value;
+            }
+            self.from = self.level;
+            self.to = value;
+            self.last = Some(stamp);
+        }
+        let age = now
+            .saturating_duration_since(self.entered.unwrap_or(stamp))
+            .as_secs_f32();
+        let mut timing = Timing::fade(now, stamp + hold, age, cfg);
+        let duration = match cfg.str("motionStyle") {
+            "None" => 0.,
+            "Fast" => 0.065,
+            _ => 0.105,
+        };
+        let dt = now.saturating_duration_since(stamp).as_secs_f32();
+        if dt < duration && self.from != self.to {
+            let t = 1. - dt / duration;
+            self.level = self.to + (self.from - self.to) * t * t * t;
+            timing.moving = true;
+        } else {
+            self.level = self.to;
+        }
+        timing
     }
 }
 
@@ -260,17 +298,19 @@ mod tests {
     fn volume_stays_visible_on_repeat_and_sleeps_when_done() {
         let cfg = crate::config::defaults();
         let now = Instant::now();
-        let end = now + Duration::from_millis(1100);
-        let held = Timing::volume(now, end, &cfg);
+        let mut bar = Volume::default();
+        let at = |ms| now + Duration::from_millis(ms);
+        assert!(bar.frame(at(40), now, 0.2, &cfg).moving);
+        let held = bar.frame(at(200), now, 0.2, &cfg);
         assert_eq!(held.opacity, 1.);
         assert!(!held.moving && held.wake.is_some());
-        let next = end - Duration::from_millis(70);
-        assert!(Timing::volume(next, end, &cfg).moving);
-        assert_eq!(
-            Timing::volume(next, end + Duration::from_secs(1), &cfg).opacity,
-            1.
-        );
-        let done = Timing::volume(end, end, &cfg);
+        let next = bar.frame(at(250), at(210), 0.22, &cfg);
+        assert_eq!(next.opacity, 1.);
+        assert!(next.moving && bar.level > 0.2 && bar.level < 0.22);
+        assert!(!bar.frame(at(340), at(210), 0.22, &cfg).moving);
+        assert_eq!(bar.level, 0.22);
+        assert!(bar.frame(at(1250), at(210), 0.22, &cfg).moving);
+        let done = bar.frame(at(1310), at(210), 0.22, &cfg);
         assert!(!done.moving && done.wake.is_none() && done.opacity == 0.);
     }
 

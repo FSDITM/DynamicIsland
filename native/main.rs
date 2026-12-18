@@ -625,6 +625,22 @@ impl App {
         }
         Ok(())
     }
+    fn shelf_moved(&self, x: f32, y: f32) -> bool {
+        self.press.as_ref().is_some_and(|(_, x0, y0)| {
+            (x - x0).abs().max((y - y0).abs()) >= 4.
+        })
+    }
+
+    fn begin_shelf_drag(&mut self, x: f32, y: f32) {
+        if !self.shelf_moved(x, y) || unsafe { GetCapture() } != self.window.hwnd {
+            return;
+        }
+        if let Some((op, ..)) = self.press.take() {
+            unsafe { let _ = ReleaseCapture(); }
+            self.dispatch(&op);
+        }
+    }
+
     fn input(&mut self, m: u32, w: usize, l: isize) {
         match m {
             WAKE => self.update(),
@@ -692,7 +708,22 @@ impl App {
                 }
             }
             SETTINGS => self.services.refresh_system(),
+            WM_CANCELMODE | WM_CAPTURECHANGED => {
+                self.press = None;
+                self.slide = None;
+                self.view.scrub = None;
+            }
+            WM_MOUSEMOVE if self.press.is_some() => {
+                let x = l as i16 as f32 / self.stage.scale;
+                let y = (l >> 16) as i16 as f32 / self.stage.scale;
+                self.begin_shelf_drag(x, y);
+            }
             WM_LBUTTONUP => {
+                let x = l as i16 as f32 / self.stage.scale;
+                let y = (l >> 16) as i16 as f32 / self.stage.scale;
+                if self.shelf_moved(x, y) || unsafe { GetCapture() } != self.window.hwnd {
+                    self.press = None;
+                }
                 if let Some((s, value)) = self
                     .slide
                     .take()
@@ -795,6 +826,13 @@ impl App {
                     }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                    // Захватываем мышь до следующего сообщения. Иначе быстрый
+                    // жест может завершиться ещё до обработки нажатия.
+                    if matches!(msg.message, WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE) {
+                        while let Some((_, m, w, l)) = platform::input() {
+                            self.input(m, w, l);
+                        }
+                    }
                 }
             }
             while let Some((_, m, w, l)) = platform::input() {
@@ -904,16 +942,7 @@ impl App {
                     }
                     self.dirty = true
                 }
-                if let Some((op, x, y)) = &self.press {
-                    if (mouse.0 - x).abs() + (mouse.1 - y).abs() > 4. {
-                        let op = op.clone();
-                        self.press = None;
-                        unsafe {
-                            let _ = ReleaseCapture();
-                        }
-                        self.dispatch(&op)
-                    }
-                }
+                self.begin_shelf_drag(mouse.0, mouse.1);
                 self.dirty |=
                     inside && matches!(self.mode, Mode::Player | Mode::Panel | Mode::Card(..));
                 previous = mouse;
@@ -935,13 +964,12 @@ impl App {
                     || self.motion.closing()
             });
             let keyboard = self.state.keyboard.as_ref();
-            let volume_end = self.state.volume_feedback
+            let volume_stamp = self.state.volume_feedback
                 .filter(|start| keyboard.is_none_or(|(t, _)| t <= start))
-                .map(|start| start + D::from_millis(1100))
-                .filter(|end| *end > now);
-            let volume = volume_end.is_some();
-            let indicator = if let Some(end) = volume_end {
-                keyboard::Timing::volume(now, end, &self.cfg)
+                .filter(|start| *start + D::from_millis(1100) > now);
+            let volume = volume_stamp.is_some();
+            let indicator = if let Some(stamp) = volume_stamp {
+                self.view.volume.frame(now, stamp, self.state.volume, &self.cfg)
             } else {
                 keyboard::Timing::at(now, keyboard, &self.cfg)
             };
@@ -954,7 +982,7 @@ impl App {
                 ui::card_mode(card, self.view.alarm, &self.cfg, |text, size, bold| {
                     self.gpu.as_ref().map_or(260., |gpu| gpu.canvas.measure(text, size, bold))
                 })
-            } else if hover || self.peek > now || self.slide.is_some() {
+            } else if hover || self.peek > now || self.slide.is_some() || self.press.is_some() {
                 if self.view.tab == 0 {
                     Mode::Player
                 } else {

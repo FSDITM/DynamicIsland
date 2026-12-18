@@ -116,23 +116,6 @@ pub(crate) fn register(hwnd: HWND, events: Sender<Event>) -> Result<()> {
     unsafe { RegisterDragDrop(hwnd, &t) }
 }
 
-#[implement(IDropSource)]
-struct Source;
-impl IDropSource_Impl for Source_Impl {
-    fn QueryContinueDrag(&self, esc: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
-        if esc.as_bool() {
-            DRAGDROP_S_CANCEL
-        } else if (keys & MK_LBUTTON).0 == 0 {
-            DRAGDROP_S_DROP
-        } else {
-            S_OK
-        }
-    }
-    fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
-        DRAGDROP_S_USEDEFAULTCURSORS
-    }
-}
-
 struct Items(Vec<*const Common::ITEMIDLIST>);
 impl Drop for Items {
     fn drop(&mut self) {
@@ -141,8 +124,7 @@ impl Drop for Items {
         }
     }
 }
-pub(crate) fn drag(paths: &[String]) -> Result<()> {
-    let source: IDropSource = Source.into();
+fn file_data(paths: &[String]) -> Result<IDataObject> {
     let mut ids = Items(vec![]);
     unsafe {
         for p in paths {
@@ -152,13 +134,66 @@ pub(crate) fn drag(paths: &[String]) -> Result<()> {
         }
         let group = SHCreateShellItemArrayFromIDLists(&ids.0)?;
         let data: IDataObject = group.BindToHandler(None, &BHID_DataObject)?;
-        let mut effect = DROPEFFECT_NONE;
-        DoDragDrop(
-            &data,
-            &source,
-            DROPEFFECT_COPY | DROPEFFECT_MOVE,
-            &mut effect,
-        )
-        .ok()
+        data.QueryGetData(&FORMAT).ok()?;
+        Ok(data)
+    }
+}
+
+pub(crate) fn drag(hwnd: HWND, paths: &[String]) -> Result<()> {
+    let data = file_data(paths)?;
+    // Оболочка сама ведёт курсор и отменяет перенос по Esc.
+    // На полке только ссылки. Не разрешаем приёмнику удалить оригиналы.
+    unsafe { SHDoDragDrop(Some(hwnd), &data, None, DROPEFFECT_COPY)? };
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, sync::mpsc};
+
+    #[test]
+    fn shell_exposes_individual_and_mixed_folder_files() {
+        let root = std::env::temp_dir().join(format!("di-drop-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+                unsafe { OleUninitialize() };
+            }
+        }
+        unsafe { OleInitialize(None).unwrap() };
+        let _cleanup = Cleanup(root.clone());
+        fs::create_dir(root.join("другая папка")).unwrap();
+        let paths = ["1 тест.txt", "другая папка/два.txt"].map(|name| {
+            let path = root.join(name);
+            fs::write(&path, "ok").unwrap();
+            path.to_str().unwrap().replace('/', "\\")
+        });
+        let (events, rx) = mpsc::channel();
+        let target: IDropTarget = Target {
+            events,
+            accepts: Cell::new(false),
+        }
+        .into();
+        for list in [&paths[..1], &paths[..]] {
+            let data = file_data(list).unwrap();
+            let mut effect = DROPEFFECT_COPY;
+            unsafe {
+                target
+                    .DragEnter(&data, MK_LBUTTON, POINTL::default(), &mut effect)
+                    .unwrap();
+                assert_eq!(effect, DROPEFFECT_COPY);
+                target
+                    .Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL::default(), &mut effect)
+                    .unwrap();
+            }
+            let Event::Files(received) = rx.try_recv().unwrap() else {
+                panic!("Нет файлов")
+            };
+            assert_eq!(received, list);
+            assert!(list.iter().all(|p| fs::read_to_string(p).unwrap() == "ok"));
+        }
     }
 }

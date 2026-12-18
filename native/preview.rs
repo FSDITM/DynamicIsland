@@ -246,6 +246,7 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
         let mut sample;
         if matches!(i, 15 | 16) {
             view.show_volume = true;
+            view.volume.level = media.volume;
             view.indicator_opacity = 1.;
         }
         let media = if (10..=14).contains(&i) {

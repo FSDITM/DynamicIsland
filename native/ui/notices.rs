@@ -60,7 +60,7 @@ fn caption(weight: f32) -> f32 {
 }
 
 impl Paint<'_> {
-    pub(super) fn level(&mut self, r: R, volume: f32, muted: bool) {
+    pub(super) fn level(&mut self, r: R, volume: f32, level: f32, muted: bool) {
         let volume = volume.clamp(0., 1.);
         let cy = r.1 + r.3 / 2.;
         let label = format!("{:.0}%", volume * 100.);
@@ -87,8 +87,8 @@ impl Paint<'_> {
         if length >= 18. {
             let start = left + 26.;
             self.fill(R(start, cy - 2.5, length, 5.), 2.5, self.hover);
-            if volume > 0. {
-                let fill = (length * volume).max(1.);
+            if level > 0. {
+                let fill = (length * level.clamp(0., 1.)).max(1.);
                 self.fill(R(start, cy - 2.5, fill, 5.), 2.5f32.min(fill / 2.), ink);
             }
         }

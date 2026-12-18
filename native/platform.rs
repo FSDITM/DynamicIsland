@@ -305,7 +305,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         // Выход из системы: вернуть баннеры уведомлений, пока процесс ещё жив.
         WM_ENDSESSION if w.0 != 0 => crate::end_session(),
         WM_SETTINGCHANGE => QUEUE.with(|q| q.borrow_mut().push_back((h, SETTINGS, 0, 0))),
-        WM_HOTKEY | WM_CLIPBOARDUPDATE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_LBUTTONDOWN
+        WM_MOUSEMOVE if w.0 & 1 != 0 && GetCapture() == h => {
+            QUEUE.with(|q| q.borrow_mut().push_back((h, m, w.0, l.0)));
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE | WM_HOTKEY | WM_CLIPBOARDUPDATE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_LBUTTONDOWN
         | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_CLOSE | WAKE | TRAY => {
             QUEUE.with(|q| q.borrow_mut().push_back((h, m, w.0, l.0)));
             return LRESULT(0);
