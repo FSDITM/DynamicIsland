@@ -29,7 +29,8 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
     media.artist = "Проверка плеера".into();
     media.battery = Some(72);
     media.duration = 180.;
-    media.volume = 0.6;
+    media.volume = 0.28;
+    media.muted = std::env::var_os("DI_MUTED").is_some();
     let mut cfg = config::defaults();
     if let Ok(style) = std::env::var("DI_STYLE") {
         cfg["islandStyle"] = serde_json::json!(style);
@@ -78,12 +79,18 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
         cfg["keyStyle"] = json!(style);
         cfg["restWidth"] = json!(185);
     }
-    let transition = std::env::var_os("DI_MOTION").is_some();
+    let sequence = std::env::var("DI_MOTION").ok();
+    let transition = sequence.is_some();
     if transition {
         cfg["restWidth"] = json!(185);
         cfg["animationSpeed"] = json!(0.4);
     }
     let mut motion = Motion::start(&cfg);
+    if sequence.as_deref() == Some("swap") {
+        for _ in 0..10 {
+            motion.step(&cfg, Mode::Player, 0.08, (185., 38.), true);
+        }
+    }
     let data = Data {
         cfg: &cfg,
         media: &media,
@@ -108,6 +115,14 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
         "caps-on",
         "caps-off",
         "caps-player",
+        "volume",
+        "volume-player",
+        "status",
+        "vpn",
+        "download",
+        "timer",
+        "message",
+        "alarm",
     ];
     let mut animated = View::default();
     let count = if transition { 90 } else { names.len() };
@@ -123,7 +138,9 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
             },
             9 => (Mode::Notch, 190, 7),
             10..=13 => (Mode::Rest, cfg.n("restWidth") as u32, 38),
-            14 => (Mode::Player, 450, 132),
+            14 | 16 => (Mode::Player, 450, 132),
+            15 => (Mode::Rest, cfg.n("restWidth") as u32, 38),
+            17..=22 => (Mode::Rest, 450, 104),
             _ => (
                 Mode::Panel,
                 cfg.n("panelWidth") as u32,
@@ -131,7 +148,7 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
             ),
         };
         let mut view = View {
-            tab: if i == 14 { 0 } else { i.min(7) },
+            tab: if i == 14 || i == 16 { 0 } else { i.min(7) },
             notes: [("План релиза", "Заметки"), ("Купить кофе", "Задачи"), ("Темы для виджета", "Идеи")]
                 .iter()
                 .enumerate()
@@ -146,7 +163,27 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
         };
         let liquid_style = std::env::var("DI_STYLE").as_deref() == Ok("Liquid");
         let (mode, w, h, reveal, view, width, height) = if transition {
-            let mode = if (1..46).contains(&frame) { Mode::Player } else { Mode::Rest };
+            let open = (1..46).contains(&frame);
+            let mode = match sequence.as_deref() {
+                Some("card" | "swap") if open => {
+                    if animated.card.is_none() {
+                        animated.card = Some(Card {
+                            kind: di_services::CardKind::Vpn(true),
+                            title: "VPN подключён".into(),
+                            subtitle: "Германия".into(),
+                            ..Default::default()
+                        });
+                    }
+                    Mode::Card(260, 66)
+                }
+                Some("card" | "swap") => {
+                    animated.take_card();
+                    if sequence.as_deref() == Some("swap") { Mode::Player } else { Mode::Rest }
+                }
+                Some("notch") if open => Mode::Notch,
+                _ if open => Mode::Player,
+                _ => Mode::Rest,
+            };
             let rest = motion::rest_size(&cfg, &media);
             let ([w, h, _, _, reveal], _) = motion.step(&cfg, mode, 1. / 60., rest, liquid_style);
             (mode, w, h, reveal, &mut animated, 1020, 304)
@@ -185,13 +222,36 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
             b: 0.16,
             a: 1.,
         }));
+        let (mode, w, h) = if i >= 17 {
+            use di_services::CardKind::*;
+            let (kind, title, subtitle) = match i {
+                17 => (Info, "Вид · Чёлка", ""),
+                18 => (Vpn(true), "VPN подключён", "Германия"),
+                19 => (Download, "Файл загружен", "Презентация.pdf · 3,8 МБ"),
+                20 => (Timer, "Время вышло", ""),
+                21 => (Message, "Сообщение", "Встречаемся сегодня в 18:00"),
+                _ => (Reminder, "Напоминание", "Забрать заказ"),
+            };
+            let mut card = Card { kind, title: title.into(), subtitle: subtitle.into(), ..Default::default() };
+            if kind == Download { card.file = Some("Презентация.pdf".into()); }
+            if kind == Timer { card.buttons.push(("Ещё 5 мин".into(), "timer:5".into())); }
+            view.alarm = kind == Reminder;
+            let mode = ui::card_mode(&card, view.alarm, &cfg, |t,s,b| c.measure(t,s,b));
+            view.card = Some(card);
+            let (w,h) = mode.size(&cfg, (w,h));
+            (mode,w,h)
+        } else { (mode,w,h) };
         let rect = Rect(width as f32 / (2. * scale as f32) - w / 2., if liquid_style { 0. } else { 10. }, w, h);
         let outline = liquid_style.then(|| liquid::outline(rect, cfg.n("cornerRadius")));
         let mut sample;
-        let media = if i >= 10 {
+        if matches!(i, 15 | 16) {
+            view.show_volume = true;
+            view.indicator_opacity = 1.;
+        }
+        let media = if (10..=14).contains(&i) {
             sample = media.clone();
             sample.keyboard = Some((Instant::now(), keyboard::sample(if i == 14 { 2 } else { i - 10 })));
-            view.key_opacity = 1.;
+            view.indicator_opacity = 1.;
             &sample
         } else {
             &media
@@ -210,7 +270,7 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
             reveal,
             &data,
             (-1., -1.),
-            0.,
+            frame as f32 / 60.,
         );
         c.rt.EndDraw(None, None).map_err(err)?;
         let mut pixels = vec![0; (width * height * 4) as usize];

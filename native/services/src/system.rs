@@ -165,6 +165,9 @@ fn audio(h: &Shared, name: &str, v: f32) -> Result<()> {
                 s.inputs = inputs;
                 s.outputs = outputs;
             }
+            if matches!(name, "wheel" | "mute") {
+                s.volume_feedback = Some(Instant::now());
+            }
             s.volume = level;
             s.muted = muted;
             s.mic_muted = mic_muted
@@ -534,15 +537,13 @@ pub(super) fn vpn(h: Hub, rx: Rx, tx: Tx) {
             }
             // Только смена самого подключения, не переключатель события.
             if previous.as_ref().is_some_and(|(was, _)| *was != active) && enabled {
-                h.card(
-                    if up {
-                        "VPN подключён"
-                    } else {
-                        "VPN отключён"
-                    },
-                    &detail,
-                    3.,
-                );
+                h.post(Card {
+                    kind: CardKind::Vpn(up),
+                    title: if up { "VPN подключён" } else { "VPN отключён" }.into(),
+                    subtitle: detail.clone(),
+                    seconds: 3.,
+                    ..Default::default()
+                });
             }
             h.chip(40, if up && enabled { short } else { String::new() });
             h.update(|s| {

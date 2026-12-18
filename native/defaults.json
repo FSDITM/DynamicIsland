@@ -79,6 +79,7 @@
   "eventSteam": false,
   "eventRecording": true,
   "wheelVolume": true,
+  "volumeKeys": true,
   "showLyrics": true,
   "weatherCity": "",
   "weatherCityResolved": "",

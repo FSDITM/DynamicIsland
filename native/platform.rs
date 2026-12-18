@@ -115,12 +115,56 @@ pub fn parse_key(combo: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     }
     (key != 0).then_some((m, key))
 }
+// Windows присылает только эти три команды. Повтор при удержании нужен
+// для уровня звука, но не для переключателя «без звука».
+const VOLUME_KEYS: [(i32, VIRTUAL_KEY, &str, f32); 3] = [
+    (210, VK_VOLUME_DOWN, "wheel", -0.02),
+    (211, VK_VOLUME_UP, "wheel", 0.02),
+    (212, VK_VOLUME_MUTE, "mute", 0.),
+];
+
+pub fn volume_key(id: usize) -> Option<(&'static str, f32)> {
+    VOLUME_KEYS.iter().find(|k| k.0 as usize == id).map(|k| (k.2, k.3))
+}
+
+#[test]
+fn volume_commands_do_not_shadow_other_hotkeys() {
+    assert_eq!(volume_key(100), None);
+    assert_eq!(volume_key(210), Some(("wheel", -0.02)));
+    assert_eq!(volume_key(211), Some(("wheel", 0.02)));
+    assert_eq!(volume_key(212), Some(("mute", 0.)));
+}
+
+fn register_volume_keys(hwnd: HWND, enabled: bool) -> bool {
+    unsafe {
+        let clear = || {
+            for (id, ..) in VOLUME_KEYS {
+                let _ = UnregisterHotKey(Some(hwnd), id);
+            }
+        };
+        clear();
+        if enabled {
+            for (id, key, ..) in VOLUME_KEYS {
+                let flags = if key == VK_VOLUME_MUTE { MOD_NOREPEAT } else { HOT_KEY_MODIFIERS(0) };
+                if RegisterHotKey(Some(hwnd), id, flags, key.0 as u32).is_err() {
+                    clear();
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 pub fn register(hwnd: HWND, cfg: &Value) -> Vec<String> {
     unsafe {
         for i in 0..KEYS.len() {
             let _ = UnregisterHotKey(Some(hwnd), 100 + i as i32);
         }
         let mut errors = vec![];
+        if !register_volume_keys(hwnd, cfg.on("volumeKeys")) {
+            errors.push("кнопки громкости".into());
+        }
         for (i, key) in KEYS.iter().enumerate() {
             let text = cfg.str(key);
             if !text.is_empty()

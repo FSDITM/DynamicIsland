@@ -228,11 +228,12 @@ impl App {
     }
     fn cards(&mut self, now: Instant) {
         if self.view.card.is_some() && now >= self.until {
-            self.view.card = None;
+            self.view.take_card();
             self.view.alarm = false;
             self.dirty = true
         }
-        if self.view.card.is_none() && !self.hidden && !self.watch.full {
+        let volume = self.state.volume_feedback.is_some_and(|t| now < t + D::from_millis(1100));
+        if self.view.card.is_none() && !volume && !self.hidden && !self.watch.full {
             if let Some((card, alarm)) = self.queue.pop_front() {
                 self.until = now + D::from_secs_f32(card.seconds.clamp(1., 60.));
                 self.view.card = Some(card);
@@ -251,6 +252,12 @@ impl App {
         {
             self.peek = Instant::now() + D::from_secs_f32(self.cfg.n("peekSeconds"));
             self.view.tab = 0
+        }
+        if s.volume_feedback != self.state.volume_feedback {
+            if let Some(card) = self.view.take_card() {
+                self.queue.push_front((card, self.view.alarm));
+                self.view.alarm = false;
+            }
         }
         self.state = s;
         while let Some(c) = self.services.pop_card() {
@@ -277,6 +284,7 @@ impl App {
                     });
                     self.enqueue(
                         Card {
+                            kind: if timer { di_services::CardKind::Timer } else { di_services::CardKind::Reminder },
                             title,
                             subtitle,
                             seconds: 20.,
@@ -348,7 +356,7 @@ impl App {
         if cfg.on("showNotifications") && !self.cfg.on("showNotifications") {
             di_services::request_notifications()
         }
-        if KEYS.iter().any(|k| cfg[*k] != self.cfg[*k]) {
+        if KEYS.iter().any(|k| cfg[*k] != self.cfg[*k]) || cfg["volumeKeys"] != self.cfg["volumeKeys"] {
             let bad = register(self.window.hwnd, &cfg);
             if !bad.is_empty() {
                 self.toast(format!("Заняты клавиши: {}", bad.join(", ")))
@@ -389,7 +397,7 @@ impl App {
         self.view.tab = i;
         self.view.scroll = 0;
         // Напоминание не стирается переключением вкладки, а возвращается в очередь.
-        if let Some(card) = self.view.card.take() {
+        if let Some(card) = self.view.take_card() {
             if self.view.alarm {
                 self.queue.push_front((card, true))
             }
@@ -458,7 +466,12 @@ impl App {
                     self.capture.clips().iter().map(|c| (c.id, c.full_text())).collect(),
                 );
             }
-            "timer" => self.tools.start_timer(index as u32),
+            "timer" => {
+                if self.view.card.as_ref().is_some_and(|c| c.kind == di_services::CardKind::Timer) {
+                    self.view.take_card();
+                }
+                self.tools.start_timer(index as u32)
+            },
             "stop" => self.tools.stop_timer(),
             "forget" => self.tools.remove(arg),
             "new" | "edit" => self.tools.edit(
@@ -474,7 +487,7 @@ impl App {
                 self.view.scroll = 0
             }
             "dismiss" | "snooze" | "reveal" => {
-                if let Some(c) = self.view.card.take() {
+                if let Some(c) = self.view.take_card() {
                     if name == "snooze" {
                         self.tools.snooze(&c.title)
                     }
@@ -509,7 +522,7 @@ impl App {
                 }
             }
             "open" => {
-                self.view.card = None;
+                self.view.take_card();
                 self.view.alarm = false;
                 open(arg)
             }
@@ -617,7 +630,9 @@ impl App {
             WAKE => self.update(),
             WM_CLOSE => self.dispatch("quit"),
             WM_HOTKEY => {
-                if let Some(op) = OPS.get(w.wrapping_sub(100)) {
+                if let Some((action, delta)) = volume_key(w) {
+                    self.services.action(action, delta);
+                } else if let Some(op) = OPS.get(w.wrapping_sub(100)) {
                     self.dispatch(op)
                 }
             }
@@ -671,18 +686,9 @@ impl App {
                     self.dirty = true
                 } else if self.view.tab == 0
                     && self.cfg.on("wheelVolume")
-                    && self.view.card.as_ref().is_none_or(|c| c.title == VOLUME)
+                    && self.view.card.is_none()
                 {
-                    let next = (self.state.volume + delta as f32 * 0.02).clamp(0., 1.);
                     self.services.action("wheel", delta as f32 * 0.02);
-                    self.state.volume = next;
-                    self.view.card = Some(Card {
-                        title: VOLUME.into(),
-                        subtitle: format!("{:.0}%", next * 100.),
-                        ..Default::default()
-                    });
-                    self.until = Instant::now() + D::from_millis(1200);
-                    self.dirty = true
                 }
             }
             SETTINGS => self.services.refresh_system(),
@@ -827,6 +833,7 @@ impl App {
             for n in self.capture.poll() {
                 self.enqueue(
                     Card {
+                        kind: di_services::CardKind::Capture,
                         title: n.text,
                         seconds: if n.open.is_some() { 6. } else { 3. },
                         click: n.open.map(|p| format!("open:{p}")),
@@ -908,7 +915,7 @@ impl App {
                     }
                 }
                 self.dirty |=
-                    inside && matches!(self.mode, Mode::Player | Mode::Panel | Mode::Card);
+                    inside && matches!(self.mode, Mode::Player | Mode::Panel | Mode::Card(..));
                 previous = mouse;
             }
             if unsafe { GetCapture() } != self.window.hwnd {
@@ -927,11 +934,26 @@ impl App {
                     || matches!(self.mode, Mode::Panel | Mode::Player)
                     || self.motion.closing()
             });
-            let key = keyboard::Timing::at(now, self.state.keyboard.as_ref(), &self.cfg);
+            let keyboard = self.state.keyboard.as_ref();
+            let volume_end = self.state.volume_feedback
+                .filter(|start| keyboard.is_none_or(|(t, _)| t <= start))
+                .map(|start| start + D::from_millis(1100))
+                .filter(|end| *end > now);
+            let volume = volume_end.is_some();
+            let indicator = if let Some(end) = volume_end {
+                keyboard::Timing::volume(now, end, &self.cfg)
+            } else {
+                keyboard::Timing::at(now, keyboard, &self.cfg)
+            };
+            self.view.show_volume = volume;
             let mode = if self.hidden || self.watch.full {
                 Mode::Hidden
-            } else if self.view.card.is_some() {
-                Mode::Card
+            } else if volume && !matches!(self.mode, Mode::Player | Mode::Panel) {
+                Mode::Rest
+            } else if let Some(card) = &self.view.card {
+                ui::card_mode(card, self.view.alarm, &self.cfg, |text, size, bold| {
+                    self.gpu.as_ref().map_or(260., |gpu| gpu.canvas.measure(text, size, bold))
+                })
             } else if hover || self.peek > now || self.slide.is_some() {
                 if self.view.tab == 0 {
                     Mode::Player
@@ -940,7 +962,7 @@ impl App {
                 }
             } else if auto && !self.edge_open {
                 Mode::Hidden
-            } else if self.watch.notch && key.opacity == 0. && !key.moving {
+            } else if self.watch.notch && indicator.opacity == 0. && !indicator.moving {
                 if self.cfg.str("collapsedLook") == "Hidden" {
                     Mode::Hidden
                 } else {
@@ -949,13 +971,13 @@ impl App {
             } else {
                 Mode::Rest
             };
-            let key_opacity = if matches!(mode, Mode::Rest | Mode::Player | Mode::Panel) {
-                key.opacity
+            let indicator_opacity = if matches!(mode, Mode::Rest | Mode::Player | Mode::Panel) {
+                indicator.opacity
             } else {
                 0.
             };
-            if self.view.key_opacity != key_opacity {
-                self.view.key_opacity = key_opacity;
+            if self.view.indicator_opacity != indicator_opacity {
+                self.view.indicator_opacity = indicator_opacity;
                 self.dirty = true;
             }
             if mode != self.mode {
@@ -994,7 +1016,7 @@ impl App {
                 let ([w, h, y, fade, reveal], moving) = self.motion.step(&self.cfg, mode, dt, motion::rest_size(&self.cfg, &self.state), self.notch_style());
                 self.rect = self.stage.rect(w, h, y);
                 active = moving
-                    || (key.moving && matches!(mode, Mode::Rest | Mode::Player | Mode::Panel));
+                    || (indicator.moving && matches!(mode, Mode::Rest | Mode::Player | Mode::Panel));
                 last = now;
                 let rad = self.cfg.n("cornerRadius").min(h / 2.).min(w / 2.);
                 let visible = mode != Mode::Hidden && fade > 0.01;
@@ -1037,6 +1059,7 @@ impl App {
                         })
                         .is_err()
                     });
+                    active |= self.view.swap.is_some() && self.gpu.is_some();
                     if failed {
                         // Графика пересоздастся на следующих кругах, приложение живёт.
                         self.gpu = None;
@@ -1060,7 +1083,8 @@ impl App {
                 let poll = if auto { 40 } else if inside { 32 } else { 330 };
                 tick.min(Instant::now() + D::from_millis(poll))
             };
-            let deadline = key.wake.map_or(deadline, |at| deadline.min(at));
+            let deadline = indicator.wake.map_or(deadline, |at| deadline.min(at));
+            let deadline = if self.view.card.is_some() { deadline.min(self.until) } else { deadline };
             let wait = deadline
                 .saturating_duration_since(Instant::now())
                 .as_micros()
@@ -1074,7 +1098,6 @@ impl App {
         Ok(())
     }
 }
-const VOLUME: &str = "Громкость";
 fn open(target: &str) {
     unsafe {
         ShellExecuteW(

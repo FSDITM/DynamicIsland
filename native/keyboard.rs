@@ -27,6 +27,23 @@ impl Timing {
         if !enabled || now >= end {
             return Self::default();
         }
+        Self::fade(
+            now,
+            end,
+            now.saturating_duration_since(*start).as_secs_f32(),
+            cfg,
+        )
+    }
+
+    pub fn volume(now: Instant, end: Instant, cfg: &Value) -> Self {
+        if now >= end {
+            return Self::default();
+        }
+        // Повторные шаги колеса меняют уровень без мигания.
+        Self::fade(now, end, 1., cfg)
+    }
+
+    fn fade(now: Instant, end: Instant, elapsed: f32, cfg: &Value) -> Self {
         let speed = match cfg.str("motionStyle") {
             "None" => {
                 return Self {
@@ -38,7 +55,6 @@ impl Timing {
             "Fast" => 1.5,
             _ => 1.,
         };
-        let elapsed = now.saturating_duration_since(*start).as_secs_f32();
         let left = end.duration_since(now).as_secs_f32();
         let t = (speed * (elapsed / 0.125).min(left / 0.165)).min(1.);
         Self {
@@ -113,7 +129,11 @@ pub fn draw(
         KeyChange::Language { code, .. } => (c.measure(code, 11., true) + 14.).max(32.),
         KeyChange::Caps(_) => height + 4.,
     };
-    let clock_w = if clock.is_empty() { 0. } else { c.measure(clock, 15., true) };
+    let clock_w = if clock.is_empty() {
+        0.
+    } else {
+        c.measure(clock, 15., true)
+    };
     let with_clock =
         !header && style == "Clock" && !clock.is_empty() && room >= clock_w + 12. + key_width;
     if with_clock {
@@ -234,6 +254,24 @@ mod tests {
         assert!(at(990).moving);
         assert_eq!(at(1100).opacity, 0.);
         assert!(at(1100).wake.is_none());
+    }
+
+    #[test]
+    fn volume_stays_visible_on_repeat_and_sleeps_when_done() {
+        let cfg = crate::config::defaults();
+        let now = Instant::now();
+        let end = now + Duration::from_millis(1100);
+        let held = Timing::volume(now, end, &cfg);
+        assert_eq!(held.opacity, 1.);
+        assert!(!held.moving && held.wake.is_some());
+        let next = end - Duration::from_millis(70);
+        assert!(Timing::volume(next, end, &cfg).moving);
+        assert_eq!(
+            Timing::volume(next, end + Duration::from_secs(1), &cfg).opacity,
+            1.
+        );
+        let done = Timing::volume(end, end, &cfg);
+        assert!(!done.moving && done.wake.is_none() && done.opacity == 0.);
     }
 
     #[test]

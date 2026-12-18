@@ -1,3 +1,5 @@
+mod notices;
+pub use notices::card_mode;
 use crate::{
     config::Options,
     gpu::{Canvas, Rect as R},
@@ -32,7 +34,10 @@ pub struct View {
     pub scrolling: bool,
     pub last_expanded: Option<Mode>,
     pub last_compact: Option<Mode>,
-    pub key_opacity: f32,
+    pub indicator_opacity: f32,
+    pub show_volume: bool,
+    pub retiring: Option<(Card, bool)>,
+    pub swap: Option<(Mode, f32)>,
 }
 pub struct Data<'a> {
     /// Общий контур чёлки для заливки и региона окна.
@@ -441,6 +446,13 @@ impl Paint<'_> {
     }
 }
 impl View {
+    pub fn take_card(&mut self) -> Option<Card> {
+        let card = self.card.take()?;
+        self.swap = None;
+        self.retiring = Some((card.clone(), self.alarm));
+        Some(card)
+    }
+
     pub fn draw(
         &mut self,
         c: &mut Canvas,
@@ -505,33 +517,14 @@ impl View {
         }
         let palette = (fg, muted, surface, hover, line, accent, light);
         let opacity = c.alpha;
-        match mode {
-            Mode::Rest | Mode::Notch => {
-                self.last_compact = Some(mode);
-                if reveal == 0. {
-                    self.last_expanded = None;
-                }
-            }
-            Mode::Hidden => return,
-            _ => self.last_expanded = Some(mode),
-        }
-        let Some(expanded) = self.last_expanded else {
-            self.content(c, r, mode, d, mouse, phase, palette, 1.);
-            return;
-        };
-        let compact = self.last_compact.unwrap_or(Mode::Rest);
         let rest = crate::motion::rest_size(cfg, m);
-        let (small, large) = if expanded == Mode::Card && self.card.is_none() {
-            (1., 0.)
-        } else {
-            content_weights(reveal)
-        };
-        for (layout, weight) in [(compact, small), (expanded, large)] {
+        let layers = self.layers(mode, phase, reveal, r.3, rest.1, cfg);
+        for (layout, weight, outgoing) in layers {
             if weight < 0.005 {
                 continue;
             }
             let mut bounds = centered(r, layout.size(cfg, rest));
-            if layout == compact && bounds.3 < r.3 {
+            if layout == Mode::Rest && bounds.3 < r.3 {
                 // Удерживаем часы на месте до появления вкладок.
                 bounds.1 = if cfg.str("anchor") == "Bottom" {
                     r.1 + r.3 - bounds.3
@@ -545,8 +538,8 @@ impl View {
             };
             let fit = (r.2 / bounds.2).min(r.3 / bounds.3).min(1.);
             // Компактная строка немного сжимается, плеер растёт вместе с окном.
-            let scale = if layout == compact { fit * (1. - 0.10 * (1. - weight)) } else { fit };
-            let interactive = layout == mode && weight >= 0.5;
+            let scale = if layout == Mode::Rest { fit * (1. - 0.10 * (1. - weight)) } else { fit };
+            let interactive = !outgoing && layout == mode && weight >= 0.5;
             let pointer = if interactive {
                 (center.X + (mouse.0 - center.X) / scale, center.Y + (mouse.1 - center.Y) / scale)
             } else {
@@ -559,7 +552,7 @@ impl View {
             }
             c.alpha = opacity * weight;
             let tabs = smooth((reveal - 0.48) / 0.26);
-            self.content(c, bounds, layout, d, pointer, phase, palette, tabs);
+            self.content(c, bounds, layout, d, pointer, phase, palette, tabs, outgoing, weight);
             if scale < 1. {
                 unsafe { c.rt.SetTransform(&windows_numerics::Matrix3x2::identity()) };
             }
@@ -588,6 +581,8 @@ impl View {
         phase: f32,
         (fg, muted, surface, hover, line, accent, light): (u32, u32, u32, u32, u32, u32, bool),
         tabs: f32,
+        outgoing: bool,
+        weight: f32,
     ) {
         let cfg = d.cfg;
         let m = d.media;
@@ -617,16 +612,21 @@ impl View {
         } else {
             String::new()
         };
-        let key = m.keyboard.as_ref().map(|(_, key)| key).filter(|_| self.key_opacity > 0.);
-        if let Some(event) = key.filter(|_| mode == Mode::Rest && r.3 >= 15.) {
+        let key = m.keyboard.as_ref().map(|(_, key)| key).filter(|_| self.indicator_opacity > 0.);
+        let indicator = self.indicator_opacity > 0. && (self.show_volume || key.is_some());
+        if indicator && mode == Mode::Rest && r.3 >= 15. {
             let opacity = p.c.alpha;
-            p.c.alpha *= self.key_opacity;
-            crate::keyboard::draw(p.c, r, cfg, event, &clock, light, false);
+            p.c.alpha *= self.indicator_opacity;
+            if self.show_volume {
+                p.level(R(16., 0., r.2 - 32., r.3), m.volume, m.muted);
+            } else if let Some(event) = key {
+                crate::keyboard::draw(p.c, r, cfg, event, &clock, light, false);
+            }
             p.c.alpha = opacity;
-            if self.key_opacity >= 0.5 {
+            if self.indicator_opacity >= 0.5 {
                 return;
             }
-            p.c.alpha *= (1. - 2. * self.key_opacity).max(0.);
+            p.c.alpha *= (1. - 2. * self.indicator_opacity).max(0.);
         }
         let date = if cfg.on("showDate") {
             format!(
@@ -792,28 +792,13 @@ impl View {
             return;
         }
 
-        // ---------- Карточка события ----------
-        if let Some(card) = self.card.as_ref() {
-            if let Some(command) = &card.click {
-                p.hit(R(0., 0., w, h), command)
-            }
-            p.fill(R(0., 14., 3., h - 28.), 1.5, accent);
-            if card.image.is_some() {
-                p.art(R(20., h / 2. - 30., 44., 44.), card.image.as_ref())
-            }
-            let start = if card.image.is_some() { 76. } else { 22. };
-            p.fit(&card.title, start, 34., w - start - 52., 13.5, true, fg);
-            p.fit(&card.subtitle, start, 56., w - start - 30., 12., false, muted);
-            p.icon(R(w - 40., 12., 26., 26.), "\u{E711}", "dismiss", false, 0);
-            if self.alarm {
-                p.button(R(w - 149., h - 36., 135., 26.), "Через 10 мин", "snooze", "", false, false)
-            }
-            if card.file.is_some() {
-                p.button(R(w - 149., h - 36., 135., 26.), "Показать файл", "reveal", "", true, false)
-            }
-            for (i, (label, command)) in card.buttons.iter().take(2).enumerate() {
-                let b = R(w - 149. - i as f32 * 143., h - 36., 135., 26.);
-                p.button(b, label, command, "", i == 0, false)
+        if matches!(mode, Mode::Card(..)) {
+            if outgoing {
+                if let Some((card, alarm)) = &self.retiring {
+                    p.notice(card, *alarm, w, h, weight);
+                }
+            } else if let Some(card) = &self.card {
+                p.notice(card, self.alarm, w, h, weight);
             }
             return;
         }
@@ -847,10 +832,15 @@ impl View {
                 }
             }
             let room = w - (14. + tw * 8.) - 16.;
-            if let Some(event) = key.filter(|_| room >= 44.) {
-                p.c.alpha *= self.key_opacity;
-                let slot = p.rect(R(w - 16. - room, 4., room, 32.));
-                crate::keyboard::draw(p.c, slot, cfg, event, "", light, true);
+            if indicator && room >= 44. {
+                p.c.alpha *= self.indicator_opacity;
+                let slot = R(w - 16. - room, 4., room, 32.);
+                if self.show_volume {
+                    p.level(slot, m.volume, m.muted);
+                } else if let Some(event) = key {
+                    let slot = p.rect(slot);
+                    crate::keyboard::draw(p.c, slot, cfg, event, "", light, true);
+                }
             } else if w >= 420. {
                 let mut right = w - 16.;
                 if let Some(percent) = battery {

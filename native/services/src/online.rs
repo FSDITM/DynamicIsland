@@ -453,7 +453,13 @@ pub(super) fn weather(h: Hub, rx: Rx, _: Tx) {
                 if let Some((time, warning)) = f.warning {
                     let k = (city.clone(), time);
                     if h.enabled("rainWarning") && last_warning.as_ref() != Some(&k) {
-                        h.card(&warning, city, 6.);
+                        h.post(Card {
+                            kind: CardKind::Weather,
+                            title: warning.to_string(),
+                            subtitle: city.to_string(),
+                            seconds: 6.,
+                            ..Default::default()
+                        });
                         last_warning = Some(k);
                     }
                 }

@@ -19,7 +19,7 @@ pub enum Mode {
     Rest,
     Player,
     Panel,
-    Card,
+    Card(u16, u16),
 }
 /// Размер пилюли в покое: под музыку она шире, а мини-плеер ещё и выше.
 pub fn rest_size(cfg: &Value, state: &di_services::State) -> (f32, f32) {
@@ -41,7 +41,7 @@ impl Mode {
             Self::Rest => rest,
             Self::Player => (cfg.n("expandedWidth"), cfg.n("expandedHeight").max(124.)),
             Self::Panel => (cfg.n("panelWidth"), cfg.n("panelHeight")),
-            Self::Card => (cfg.n("expandedWidth").max(355.), 100.),
+            Self::Card(w, h) => (w as f32, h as f32),
         }
     }
 }
@@ -163,7 +163,7 @@ fn settles() {
         for mode in [
             Mode::Panel,
             Mode::Player,
-            Mode::Card,
+            Mode::Card(288, 64),
             Mode::Hidden,
             Mode::Notch,
             Mode::Rest,

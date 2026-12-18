@@ -116,6 +116,7 @@ impl Downloads {
                             let name = path.file_name().unwrap_or_default().to_string_lossy();
                             let click = Some("reveal".to_string());
                             h.post(Card {
+                                kind: CardKind::Download,
                                 title: "Файл загружен".into(),
                                 subtitle: format!("{name} · {}", size(meta.len())),
                                 seconds: 5.,

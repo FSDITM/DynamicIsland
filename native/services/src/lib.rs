@@ -89,6 +89,7 @@ pub struct State {
     pub wifi: Option<bool>,
     pub bluetooth: Option<bool>,
     pub volume: f32,
+    pub volume_feedback: Option<Instant>,
     pub duration: f32,
     pub art: Option<Arc<Image>>,
     pub bt: Vec<String>,
@@ -137,8 +138,22 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum CardKind {
+    #[default]
+    Info,
+    Vpn(bool),
+    Message,
+    Weather,
+    Timer,
+    Reminder,
+    Download,
+    Capture,
+}
+
 #[derive(Clone, Default)]
 pub struct Card {
+    pub kind: CardKind,
     pub title: String,
     pub subtitle: String,
     pub image: Option<Arc<Image>>,

@@ -363,6 +363,7 @@ fn card(n: &UserNotification, blocked: &[String]) -> Option<Card> {
             )
         });
     Some(Card {
+        kind: CardKind::Message,
         title,
         subtitle: if body.is_empty() { app } else { body },
         image,
