@@ -510,7 +510,13 @@ impl View {
         }
         c.alpha = cfg.n("opacity") * fade.clamp(0., 1.);
         match d.shape {
-            Some(shape) => c.notch(shape, bg, crate::keyboard::outline(cfg, light)),
+            Some(shape) => {
+                let border = crate::keyboard::outline(cfg, light);
+                // На семипиксельной полоске полный контур выглядит толще самой фигуры.
+                let strength = ((r.3 - 2.) / 32.).clamp(0., 1.).sqrt();
+                let edge = alpha(border, ((border >> 24) as f32 * strength).round() as u32);
+                c.notch(shape, bg, edge);
+            },
             None => c.round(r, rad, bg, 0.),
         }
         if light && d.shape.is_none() {
@@ -918,7 +924,7 @@ impl View {
         p.y += 44.;
         let w = w - 32.;
         let h = h - 56.;
-        if w < 325. || h < 140. {
+        if w < 325. || h < (if self.tab == 2 { 90. } else { 140. }) {
             return;
         }
         let area = p.rect(R(-1., -1., w + 2., h + 2.));

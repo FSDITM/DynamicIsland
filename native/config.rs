@@ -5,6 +5,10 @@ use std::{
     path::PathBuf,
 };
 use winreg::{enums::*, RegKey};
+use windows::{
+    core::HSTRING,
+    Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH},
+};
 
 pub trait Options {
     fn on(&self, k: &str) -> bool;
@@ -136,12 +140,29 @@ pub fn save(v: &Value) -> io::Result<()> {
 fn save_to(file: &std::path::Path, v: &Value) -> io::Result<()> {
     fs::create_dir_all(file.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
-    let mut f = fs::File::create(&tmp)?;
-    serde_json::to_writer_pretty(&mut f, v)?;
-    f.flush()?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(tmp, file)
+    let result = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        serde_json::to_writer_pretty(&mut f, v)?;
+        f.flush()?;
+        f.sync_all()?;
+        drop(f);
+        // std::fs::rename не заменяет существующий файл на Windows.
+        // Перемещение в той же папке с заменой сохраняет прежний JSON при ошибке.
+        let source = HSTRING::from(tmp.as_os_str());
+        let destination = HSTRING::from(file.as_os_str());
+        unsafe {
+            MoveFileExW(
+                &source,
+                &destination,
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+            .map_err(|_| io::Error::last_os_error())
+        }
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 #[cfg(test)]
 mod tests {
@@ -161,6 +182,14 @@ mod tests {
     fn atomic_replace() {
         let file = std::env::temp_dir().join(format!("di-{}-config-test.json", std::process::id()));
         save_to(&file, &json!({})).unwrap();
+        save_to(&file, &defaults()).unwrap();
+        let mut changed = defaults();
+        changed["islandStyle"] = json!("Liquid");
+        save_to(&file, &changed).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap()["islandStyle"],
+            "Liquid"
+        );
         save_to(&file, &defaults()).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap(),

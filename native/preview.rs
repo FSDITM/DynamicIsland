@@ -141,8 +141,9 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
             14 | 16 => (Mode::Player, 450, 132),
             15 => (Mode::Rest, cfg.n("restWidth") as u32, 38),
             17..=22 => (Mode::Rest, 450, 104),
+            2 => (Mode::Panel(160), cfg.n("panelWidth") as u32, 160),
             _ => (
-                Mode::Panel,
+                Mode::Panel(cfg.n("panelHeight") as u16),
                 cfg.n("panelWidth") as u32,
                 cfg.n("panelHeight") as u32,
             ),

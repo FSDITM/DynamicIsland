@@ -18,7 +18,7 @@ pub enum Mode {
     Notch,
     Rest,
     Player,
-    Panel,
+    Panel(u16),
     Card(u16, u16),
 }
 /// Размер пилюли в покое: под музыку она шире, а мини-плеер ещё и выше.
@@ -40,7 +40,7 @@ impl Mode {
             Self::Hidden | Self::Notch => (cfg.n("notchWidth"), cfg.n("notchHeight")),
             Self::Rest => rest,
             Self::Player => (cfg.n("expandedWidth"), cfg.n("expandedHeight").max(124.)),
-            Self::Panel => (cfg.n("panelWidth"), cfg.n("panelHeight")),
+            Self::Panel(height) => (cfg.n("panelWidth"), height as f32),
             Self::Card(w, h) => (w as f32, h as f32),
         }
     }
@@ -161,7 +161,7 @@ fn settles() {
         cfg["animationSpeed"] = serde_json::json!(speed);
         let mut m = Motion::start(&cfg);
         for mode in [
-            Mode::Panel,
+            Mode::Panel(310),
             Mode::Player,
             Mode::Card(288, 64),
             Mode::Hidden,

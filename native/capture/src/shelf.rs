@@ -17,6 +17,48 @@ const FORMAT: FORMATETC = FORMATETC {
     tymed: 1,
 };
 
+/// Ссылки на полке переживают перезапуск, сами файлы остаются на месте.
+pub(crate) fn load(path: &std::path::Path) -> std::result::Result<Vec<String>, String> {
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(format!("Полка не прочитана: {e}")),
+    };
+    let list: Vec<String> = serde_json::from_slice(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data))
+        .map_err(|e| format!("Полка повреждена, исходный файл сохранён: {e}"))?;
+    if list.len() > 4096 || list.iter().any(|p| !std::path::Path::new(p).is_absolute()) {
+        return Err("Полка повреждена, исходный файл сохранён".into());
+    }
+    Ok(list)
+}
+
+pub(crate) fn save(path: &std::path::Path, items: &[String]) -> std::result::Result<(), String> {
+    let parent = path.parent().ok_or("Нет папки полки")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let temp = parent.join(format!("shelf-{}-{}.tmp", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+    let result = (|| -> std::result::Result<(), String> {
+        let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&temp)
+            .map_err(|e| e.to_string())?;
+        use std::io::Write;
+        file.write_all(&serde_json::to_vec(items).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        unsafe {
+            windows::Win32::Storage::FileSystem::MoveFileExW(
+                &HSTRING::from(temp.as_os_str()),
+                &HSTRING::from(path.as_os_str()),
+                windows::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING
+                    | windows::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
+            )
+            .map_err(|e| e.to_string())
+        }
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&temp); }
+    result.map_err(|e| format!("Полка не сохранена: {e}"))
+}
+
 pub(crate) unsafe fn files(handle: HDROP) -> Vec<String> {
     let n = DragQueryFileW(handle, u32::MAX, None);
     if n > 4096 {
@@ -151,6 +193,23 @@ pub(crate) fn drag(hwnd: HWND, paths: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use std::{fs, sync::mpsc};
+
+    #[test]
+    fn shelf_survives_restart_and_corrupt_file_is_preserved() {
+        let root = std::env::temp_dir().join(format!("di-shelf-store-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("shelf.json");
+        let items = vec![root.join("пример.txt").to_string_lossy().to_string()];
+        save(&path, &items).unwrap();
+        assert_eq!(load(&path).unwrap(), items);
+        let updated = vec![root.join("новый.txt").to_string_lossy().to_string()];
+        save(&path, &updated).unwrap();
+        assert_eq!(load(&path).unwrap(), updated);
+        std::fs::write(&path, b"{broken").unwrap();
+        assert!(load(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn shell_exposes_individual_and_mixed_folder_files() {

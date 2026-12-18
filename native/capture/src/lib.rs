@@ -55,6 +55,8 @@ pub struct Capture {
     settings: Value,
     history: History,
     shelf: Vec<String>,
+    shelf_path: Option<PathBuf>,
+    shelf_error: Option<String>,
     colors: Vec<String>,
     seq: u32,
     pending: Option<(HWND, u32, Instant)>,
@@ -84,6 +86,20 @@ impl Capture {
         if !registered {
             let _ = sender.send(Event::Message("Полка не подключена к окну".into()));
         }
+        let shelf_path = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("DynamicIsland").join("rust").join("shelf.json"));
+        let (shelf, shelf_error) = match &shelf_path {
+            Some(path) => match shelf::load(path) {
+                Ok(items) => (items, None),
+                Err(e) => (vec![], Some(e)),
+            },
+            None => (vec![], Some("Нет пути APPDATA для полки".into())),
+        };
+        if let Some(e) = &shelf_error {
+            let _ = sender.send(Event::Message(e.clone()));
+        }
         let mut this = Self {
             owner,
             settings: Value::Null,
@@ -92,7 +108,9 @@ impl Capture {
             pending: None,
             sender,
             receiver,
-            shelf: vec![],
+            shelf,
+            shelf_path,
+            shelf_error,
             colors: vec![],
             worker: None,
             cancel: Arc::default(),
@@ -125,14 +143,30 @@ impl Capture {
     pub fn shelf_remove(&mut self, index: usize) {
         if index < self.shelf.len() {
             self.shelf.remove(index);
+            self.save_shelf();
         }
     }
     pub fn shelf_clear(&mut self) {
-        self.shelf.clear()
+        self.shelf.clear();
+        self.save_shelf();
+    }
+    fn save_shelf(&self) {
+        if self.shelf_error.is_some() {
+            return;
+        }
+        if let Some(path) = &self.shelf_path {
+            if let Err(e) = shelf::save(path, &self.shelf) {
+                let _ = self.sender.send(Event::Message(e));
+            }
+        }
     }
     /// Убрать с полки файлы, которых уже нет на диске.
     pub fn shelf_prune(&mut self) {
-        self.shelf.retain(|p| exists(p))
+        let old = self.shelf.len();
+        self.shelf.retain(|p| exists(p));
+        if old != self.shelf.len() {
+            self.save_shelf();
+        }
     }
     pub fn drag(&self, index: Option<usize>) -> Res<()> {
         let mut paths = match index {
@@ -246,6 +280,7 @@ impl Capture {
                         .iter()
                         .map(|p| p.to_lowercase())
                         .collect::<std::collections::HashSet<_>>();
+                    let old = self.shelf.len();
                     for path in list {
                         if self.shelf.len() >= 4096 {
                             break;
@@ -253,6 +288,9 @@ impl Capture {
                         if exists(&path) && known.insert(path.to_lowercase()) {
                             self.shelf.push(path)
                         }
+                    }
+                    if self.shelf.len() != old {
+                        self.save_shelf();
                     }
                 }
                 Event::Started(t) => {

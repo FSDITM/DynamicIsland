@@ -697,7 +697,7 @@ impl App {
             }
             WM_MOUSEWHEEL => {
                 let delta = ((w >> 16) as i16 as i32).signum();
-                if self.mode == Mode::Panel && matches!(self.view.tab, 1 | 2 | 4) {
+                if matches!(self.mode, Mode::Panel(..)) && matches!(self.view.tab, 1 | 2 | 4) {
                     self.view.scroll = self.view.scroll.saturating_add_signed(-delta as isize);
                     self.dirty = true
                 } else if self.view.tab == 0
@@ -869,7 +869,7 @@ impl App {
                     stats = now;
                 }
             }
-            if self.view.tab == 5 && self.mode == Mode::Panel && now >= system {
+            if self.view.tab == 5 && matches!(self.mode, Mode::Panel(..)) && now >= system {
                 self.services.refresh_system();
                 system = now + D::from_secs(2)
             }
@@ -950,7 +950,7 @@ impl App {
                 }
                 self.begin_shelf_drag(mouse.0, mouse.1);
                 self.dirty |=
-                    inside && matches!(self.mode, Mode::Player | Mode::Panel | Mode::Card(..));
+                    inside && matches!(self.mode, Mode::Player | Mode::Panel(..) | Mode::Card(..));
                 previous = mouse;
             }
             if unsafe { GetCapture() } != self.window.hwnd {
@@ -966,7 +966,7 @@ impl App {
             });
             let hover = self.hover.is_some_and(|t| {
                 now.duration_since(t).as_millis() >= delay as u128
-                    || matches!(self.mode, Mode::Panel | Mode::Player)
+                    || matches!(self.mode, Mode::Panel(..) | Mode::Player)
                     || self.motion.closing()
             });
             let keyboard = self.state.keyboard.as_ref();
@@ -982,7 +982,7 @@ impl App {
             self.view.show_volume = volume;
             let mode = if self.hidden || self.watch.full {
                 Mode::Hidden
-            } else if volume && !matches!(self.mode, Mode::Player | Mode::Panel) {
+            } else if volume && !matches!(self.mode, Mode::Player | Mode::Panel(..)) {
                 Mode::Rest
             } else if let Some(card) = &self.view.card {
                 ui::card_mode(card, self.view.alarm, &self.cfg, |text, size, bold| {
@@ -992,7 +992,13 @@ impl App {
                 if self.view.tab == 0 {
                     Mode::Player
                 } else {
-                    Mode::Panel
+                    let height = if self.view.tab == 2 {
+                        let count = self.capture.shelf().len().min(5) as u16;
+                        (96 + count * 34).max(160).min(self.cfg.n("panelHeight") as u16)
+                    } else {
+                        self.cfg.n("panelHeight") as u16
+                    };
+                    Mode::Panel(height)
                 }
             } else if auto && !self.edge_open {
                 Mode::Hidden
@@ -1005,7 +1011,7 @@ impl App {
             } else {
                 Mode::Rest
             };
-            let indicator_opacity = if matches!(mode, Mode::Rest | Mode::Player | Mode::Panel) {
+            let indicator_opacity = if matches!(mode, Mode::Rest | Mode::Player | Mode::Panel(..)) {
                 indicator.opacity
             } else {
                 0.
@@ -1050,7 +1056,7 @@ impl App {
                 let ([w, h, y, fade, reveal], moving) = self.motion.step(&self.cfg, mode, dt, motion::rest_size(&self.cfg, &self.state), self.notch_style());
                 self.rect = self.stage.rect(w, h, y);
                 active = moving
-                    || (indicator.moving && matches!(mode, Mode::Rest | Mode::Player | Mode::Panel));
+                    || (indicator.moving && matches!(mode, Mode::Rest | Mode::Player | Mode::Panel(..)));
                 last = now;
                 let rad = self.cfg.n("cornerRadius").min(h / 2.).min(w / 2.);
                 let visible = mode != Mode::Hidden && fade > 0.01;
