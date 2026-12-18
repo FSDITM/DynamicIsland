@@ -184,7 +184,17 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     }
     parts.nth(1)
 }
-fn steam(previous: &mut Option<u64>) -> String {
+fn steam_progress(previous: &mut Option<(u64, u64)>, total: u64, done: u64) -> String {
+    // Ожидающее обновление тоже попадает в манифест. Сравниваем два замера.
+    let old = std::mem::replace(previous, (total > 0).then_some((total, done)));
+    if !old.is_some_and(|(size, bytes)| size == total && done > bytes) || done >= total {
+        return String::new();
+    }
+    let percent = done as u128 * 100 / total as u128;
+    if percent == 0 { "Steam <1%".into() } else { format!("Steam {percent}%") }
+}
+
+fn steam(previous: &mut Option<(u64, u64)>) -> String {
     let base = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(r"Software\Valve\Steam")
         .and_then(|k| k.get_value::<String, _>("SteamPath"));
@@ -230,13 +240,7 @@ fn steam(previous: &mut Option<u64>) -> String {
             done = done.saturating_add(number("BytesDownloaded").min(size));
         }
     }
-    let active = total > 0 && *previous != Some(done);
-    *previous = (total > 0).then_some(done);
-    if active {
-        format!("Steam {:.0}%", done as f64 * 100. / total as f64)
-    } else {
-        String::new()
-    }
+    steam_progress(previous, total, done)
 }
 fn language(lang: u32) -> Option<KeyChange> {
     let field = |key| {
@@ -339,6 +343,7 @@ pub(super) fn run(h: Hub, rx: Rx, _: Tx) {
                 if h.enabled("eventSteam") {
                     steam(&mut last_steam)
                 } else {
+                    last_steam = None;
                     String::new()
                 },
             );
@@ -437,6 +442,18 @@ mod tests {
             assert_eq!(language(locale), Some(KeyChange::Language {
                 code: short.into(), name: native.into()
             }));
+        }
+    }
+
+    #[test]
+    fn steam_requires_measured_progress() {
+        let mut last = None;
+        for (total, done, expected) in [
+            (1000, 0, ""), (1000, 0, ""), (1000, 2, "Steam <1%"),
+            (1000, 120, "Steam 12%"), (1000, 120, ""), (1000, 0, ""),
+            (2000, 300, ""), (2000, 2000, ""), (0, 0, ""), (1000, 350, ""),
+        ] {
+            assert_eq!(steam_progress(&mut last, total, done), expected);
         }
     }
 

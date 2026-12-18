@@ -76,7 +76,7 @@
   "motionStyle": "Smooth",
   "notchOutline": 11,
   "eventVpn": true,
-  "eventSteam": true,
+  "eventSteam": false,
   "eventRecording": true,
   "wheelVolume": true,
   "showLyrics": true,
