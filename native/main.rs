@@ -793,6 +793,7 @@ impl App {
         let mut next = born;
         let mut tick = born;
         let mut check = born;
+        let mut tray_retry = born;
         let mut previous = (-1., -1.);
         let mut minute = -1;
         let mut active = false;
@@ -811,7 +812,7 @@ impl App {
                         return Ok(());
                     }
                     if msg.message == self.window.taskbar {
-                        self.window.add_icon()
+                        tray_retry = Instant::now();
                     }
                     if let Some(p) = &mut self.prefs {
                         if msg.hwnd != self.window.hwnd {
@@ -845,6 +846,11 @@ impl App {
                 self.prefs = None
             }
             let now = Instant::now();
+            if now >= tray_retry {
+                // Explorer бывает ещё не готов, когда окно уже создано.
+                let ready = self.window.add_icon();
+                tray_retry = now + D::from_secs(if ready { 60 } else { 2 });
+            }
             if now >= tick {
                 self.tools.tick();
                 self.view.timer = self.tools.timer();

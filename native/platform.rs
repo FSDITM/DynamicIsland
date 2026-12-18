@@ -385,9 +385,10 @@ impl Window {
             Ok(win)
         }
     }
-    pub fn add_icon(&self) {
+    pub fn add_icon(&self) -> bool {
         unsafe {
-            let _ = Shell_NotifyIconW(NIM_ADD, &self.tray);
+            Shell_NotifyIconW(NIM_ADD, &self.tray).as_bool()
+                || Shell_NotifyIconW(NIM_MODIFY, &self.tray).as_bool()
         }
     }
     pub fn place(&mut self, s: &Stage, cfg: &Value) -> Result<()> {
