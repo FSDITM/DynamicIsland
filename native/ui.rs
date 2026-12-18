@@ -32,6 +32,7 @@ pub struct View {
     pub scrolling: bool,
     pub last_expanded: Option<Mode>,
     pub last_compact: Option<Mode>,
+    pub key_opacity: f32,
 }
 pub struct Data<'a> {
     /// Общий контур чёлки для заливки и региона окна.
@@ -496,7 +497,7 @@ impl View {
         }
         c.alpha = cfg.n("opacity") * fade.clamp(0., 1.);
         match d.shape {
-            Some(shape) => c.notch(shape, bg, if light { 0x18281e0a } else { 0x1cffffff }),
+            Some(shape) => c.notch(shape, bg, crate::keyboard::outline(cfg, light)),
             None => c.round(r, rad, bg, 0.),
         }
         if light && d.shape.is_none() {
@@ -616,6 +617,17 @@ impl View {
         } else {
             String::new()
         };
+        let key = m.keyboard.as_ref().map(|(_, key)| key).filter(|_| self.key_opacity > 0.);
+        if let Some(event) = key.filter(|_| mode == Mode::Rest && r.3 >= 15.) {
+            let opacity = p.c.alpha;
+            p.c.alpha *= self.key_opacity;
+            crate::keyboard::draw(p.c, r, cfg, event, &clock, light, false);
+            p.c.alpha = opacity;
+            if self.key_opacity >= 0.5 {
+                return;
+            }
+            p.c.alpha *= (1. - 2. * self.key_opacity).max(0.);
+        }
         let date = if cfg.on("showDate") {
             format!(
                 "{}, {} {}",
@@ -712,7 +724,11 @@ impl View {
             let mut left = inset;
             if !clock.is_empty() {
                 p.text(&clock, left, base, 15., true, LEFT, fg);
-                left += clock_width + charge.as_ref().map_or(12., |v| v.3.gap);
+                let gap = charge.as_ref().map_or(12., |v| v.3.gap);
+                if m.caps_on && cfg.on("eventCaps") && cfg.on("capsIndicator") {
+                    p.dot(left + clock_width + gap * 0.5, h * 0.5 - 4., 1.8, cfg.color("capsColor"));
+                }
+                left += clock_width + gap;
             }
             let mut x = w - inset;
             let room = if let Some((percent, label, tw, row)) = charge {
@@ -830,7 +846,12 @@ impl View {
                     p.icon(b, g, &id, i == self.tab, tint)
                 }
             }
-            if w >= 420. {
+            let room = w - (14. + tw * 8.) - 16.;
+            if let Some(event) = key.filter(|_| room >= 44.) {
+                p.c.alpha *= self.key_opacity;
+                let slot = p.rect(R(w - 16. - room, 4., room, 32.));
+                crate::keyboard::draw(p.c, slot, cfg, event, "", light, true);
+            } else if w >= 420. {
                 let mut right = w - 16.;
                 if let Some(percent) = battery {
                     let label = format!("{percent}%");

@@ -40,6 +40,8 @@ pub fn range(k: &str) -> Option<(f32, f32, f32)> {
         "shadowStrength" => (0., 2., 0.1),
         "hoverDelayMs" => (0., 2000., 20.),
         "hoverOverWindowDelayMs" => (0., 3000., 20.),
+        "keyDurationMs" => (500., 3000., 100.),
+        "notchOutline" => (0., 50., 1.),
         "animationSpeed" => (0.3, 3., 0.1),
         "peekSeconds" => (0.5, 15., 0.5),
         "horizontalOffset" => (-2000., 2000., 5.),

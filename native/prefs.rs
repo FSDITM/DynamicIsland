@@ -14,18 +14,26 @@ use windows::{
     },
 };
 const GROUPS:&[(&str,&str)]=&[
-("Вид","islandStyle Стиль острова|pillMusic Пилюля при музыке|showLoad Нагрузка ПК|notchWidth Ширина полоски|notchHeight Толщина полоски|restWidth Ширина в покое|restHeight Высота в покое|expandedWidth Ширина плеера|expandedHeight Высота плеера|cornerRadius Скругление углов|topOffset Отступ от края экрана|opacity Непрозрачность|shadowStrength Сила тени|backgroundColor Цвет фона|accentFromArt Акцент из обложки|accentColor Цвет интерфейса|equalizerColor Цвет эквалайзера|iconColor Цвет значков|tabStyle Значки вкладок|tabEmoji Эмодзи вкладок"),
-("Поведение","passThrough Сквозной режим|autoHide Автоскрытие у края|hoverDelayMs Задержка раскрытия, мс|hoverOverWindowDelayMs Поверх другого окна, мс|animationSpeed Скорость анимаций|collapseMode Когда сворачиваться|collapsedLook Свёрнутый вид|hideInFullscreen Прятаться на полном экране|collapseApps Приложения через запятую|peekOnTrackChange Показывать новый трек|peekSeconds Длительность показа, с|animateEqualizer Живой эквалайзер"),
+("Вид","islandStyle Стиль острова|pillMusic Пилюля при музыке|showLoad Нагрузка ПК|notchWidth Ширина полоски|notchHeight Толщина полоски|restWidth Ширина в покое|restHeight Высота в покое|expandedWidth Ширина плеера|expandedHeight Высота плеера|cornerRadius Скругление углов|notchOutline Яркость контура чёлки, %|topOffset Отступ от края экрана|opacity Непрозрачность|shadowStrength Сила тени|backgroundColor Цвет фона|accentFromArt Акцент из обложки|accentColor Цвет интерфейса|equalizerColor Цвет эквалайзера|iconColor Цвет значков|tabStyle Значки вкладок|tabEmoji Эмодзи вкладок"),
+("Поведение","passThrough Сквозной режим|autoHide Автоскрытие у края|hoverDelayMs Задержка раскрытия, мс|hoverOverWindowDelayMs Поверх другого окна, мс|motionStyle Анимация островка|animationSpeed Скорость анимаций|collapseMode Когда сворачиваться|collapsedLook Свёрнутый вид|hideInFullscreen Прятаться на полном экране|collapseApps Приложения через запятую|peekOnTrackChange Показывать новый трек|peekSeconds Длительность показа, с|animateEqualizer Живой эквалайзер"),
 ("Расположение","monitorIndex Экран|anchor Край экрана|horizontalOffset Смещение по горизонтали"),
 ("Содержимое","showClock Часы|showDate Дата|showBattery Заряд батареи|showEqualizer Эквалайзер|use24HourClock 24-часовое время|fontFamily Шрифт|runOnStartup Запускать при входе в систему|showMetrics Показывать метрики"),
-("Панель и события","panelWidth Ширина панели|panelHeight Высота панели|islandScale Масштаб островка|theme Тема островка|clipboardHistory История буфера обмена|clipboardLimit Сколько записей хранить|eventMicCam Микрофон и камера|eventDownloads Загрузки файлов|eventLayout Раскладка|eventCaps Caps Lock|eventVpn VPN|eventSteam Загрузки Steam|eventRecording Запись экрана OBS|wheelVolume Громкость колесом|showLyrics Слова песни|volumeDevice Устройство вывода|micDevice Микрофон|searchUrl Поиск в интернете"),
+("Панель и события","panelWidth Ширина панели|panelHeight Высота панели|islandScale Масштаб островка|theme Тема островка|clipboardHistory История буфера обмена|clipboardLimit Сколько записей хранить|eventMicCam Микрофон и камера|eventDownloads Загрузки файлов|eventVpn VPN|eventSteam Загрузки Steam|eventRecording Запись экрана OBS|wheelVolume Громкость колесом|showLyrics Слова песни|volumeDevice Устройство вывода|micDevice Микрофон|searchUrl Поиск в интернете"),
+("Клавиатура","eventLayout Показывать смену языка|eventCaps Показывать Caps Lock|keyStyle Вид индикатора|keyDurationMs Длительность показа, мс|keyColor Цвет раскладки|capsColor Цвет Caps Lock|capsIndicator Точка у часов при Caps Lock"),
 ("Уведомления","showNotifications Показывать уведомления|notificationBlocklist Не показывать от приложений|islandOnlyNotifications Убирать баннеры Windows|islandOnlyApps Мессенджеры через запятую"),
 ("Снимки и запись","screenshotFolder Папка снимков|recordFolder Папка записей|recordFps Кадров в секунду|recordHighQuality Высокое качество|recordGif Запись в GIF|islandInCapture Показывать островок в кадре|autoPasteAfterShot Вставлять после снимка"),
 ("Погода","weatherCity Город|weatherInPill Температура в пилюле|rainWarning Предупреждать об осадках|fahrenheit Градусы Фаренгейта"),
 ("Горячие клавиши","hotkey Показать или скрыть|hotkeyCommandBar Командная строка|hotkeyScreenshot Снимок области|hotkeyOcr Текст с экрана|hotkeyQr QR с экрана|hotkeyColor Пипетка|hotkeyRecord Запись экрана|hotkeyPastePlain Вставить без форматирования|hotkeyPassThrough Сквозной режим|hotkeyStyle Сменить вид"),
 ("О программе","")];
+fn section_height(height: f32) -> f32 {
+    let reserved = if height > 570. { 106. } else { 6. };
+    ((height - 124. - reserved) / GROUPS.len() as f32).clamp(22., 36.)
+}
+
 fn choices(k: &str) -> &'static [(&'static str, &'static str)] {
     match k {
+        "keyStyle" => &[("Label", "С названием"), ("Clock", "Рядом с часами"), ("Minimal", "Минимум")],
+        "motionStyle" => &[("Smooth", "Плавная"), ("Fast", "Быстрая"), ("None", "Без анимации")],
         "theme" => &[
             ("Dark", "Тёмная"),
             ("Light", "Светлая"),
@@ -166,7 +174,8 @@ impl Prefs {
         unsafe { IsWindowVisible(self.h).as_bool() }
     }
     pub fn city(&mut self) {
-        self.group = 7;
+        self.group = GROUPS.iter().position(|(_, fields)| fields.starts_with("weatherCity ")).unwrap_or(0);
+        unsafe { let _ = SetWindowTextW(self.search, w!("")); }
         self.scroll = 0;
         self.dirty = true
     }
@@ -243,21 +252,22 @@ impl Prefs {
                 0,
                 GREY,
             );
+            let step = section_height(h);
             for (i, (name, _)) in GROUPS.iter().enumerate() {
-                let y = 124. + i as f32 * 36.;
+                let y = 124. + i as f32 * step;
                 if i == self.group && self.query.is_empty() {
-                    c.round(Rect(0., y, 217., 36.), 0., 0xff201e1c, 0.);
-                    c.round(Rect(1., y, 2., 36.), 1., WHITE, 0.)
+                    c.round(Rect(0., y, 217., step), 0., 0xff201e1c, 0.);
+                    c.round(Rect(1., y, 2., step), 1., WHITE, 0.)
                 }
                 c.text(
-                    Rect(16., y, 25., 36.),
-                    ["", "", "", "", "", "", "", "", "", ""][i],
+                    Rect(16., y, 25., step),
+                    ["", "", "", "", "", "\u{E765}", "", "", "", "", ""][i],
                     14.,
                     2,
                     1,
                     GREY,
                 );
-                c.text(Rect(48., y, 162., 36.), name, 13., 0, 0, WHITE);
+                c.text(Rect(48., y, 162., step), name, 13., 0, 0, WHITE);
             }
             if h > 570. {
                 for (i, label) in ["Файл настроек", "Сбросить всё"].iter().enumerate()
@@ -305,7 +315,21 @@ impl Prefs {
                 );
                 y += 122.;
             }
-            if self.group == 9 && !search {
+            if !search && GROUPS[self.group].1.starts_with("eventLayout ") {
+                let light = cfg.str("theme") == "Light";
+                c.round(Rect(x, y, width, 86.), 16., 0xff222226, 0.);
+                let bw = ((width - 42.) / 2.).min(cfg.n("restWidth").max(120.));
+                let bh = cfg.n("restHeight").clamp(20., 56.);
+                for (i, event) in [crate::keyboard::sample(0), crate::keyboard::sample(2)].iter().enumerate() {
+                    let bx = x + width / 2. + if i == 0 { -bw - 7. } else { 7. };
+                    let r = Rect(bx, y + 43. - bh / 2., bw, bh);
+                    c.round(r, cfg.n("cornerRadius").min(bh / 2.), if light { 0xfff2f4f7 } else { cfg.color("backgroundColor") }, 0.);
+                    let clock = if cfg.on("showClock") { "17:25" } else { "" };
+                    crate::keyboard::draw(c, r, cfg, event, clock, light, false);
+                }
+                y += 102.;
+            }
+            if self.group == GROUPS.len() - 1 && !search {
                 c.text(
                     Rect(x, y, width, 38.),
                     concat!(
@@ -531,8 +555,9 @@ impl Prefs {
                 let mut r = RECT::default();
                 let _ = GetClientRect(self.h, &mut r);
                 let bottom = r.bottom as f32 / self.scale - y;
-                if (124. ..484.).contains(&y) {
-                    self.group = ((y - 124.) / 36.) as usize;
+                let step = section_height(r.bottom as f32 / self.scale);
+                if (124. ..124. + GROUPS.len() as f32 * step).contains(&y) {
+                    self.group = (((y - 124.) / step) as usize).min(GROUPS.len() - 1);
                     self.scroll = 0;
                     let _ = SetWindowTextW(self.search, w!(""));
                 } else if r.bottom as f32 / self.scale > 570. && (18. ..54.).contains(&bottom) {
@@ -547,7 +572,7 @@ impl Prefs {
                         *cfg = config::defaults();
                         cfg["bannerBackup"] = backup;
                     }
-                } else if (62. ..98.).contains(&bottom) {
+                } else if r.bottom as f32 / self.scale > 570. && (62. ..98.).contains(&bottom) {
                     if let Ok(p) = config::path() {
                         let _ = std::process::Command::new(
                             std::path::PathBuf::from(
@@ -631,6 +656,11 @@ impl Drop for Prefs {
 #[test]
 fn settings_keys() {
     let c = config::defaults();
+    for height in [480., 571., 600., 720., 860.] {
+        let bottom = 124. + section_height(height) * GROUPS.len() as f32;
+        let reserved = if height > 570. { 98. } else { 0. };
+        assert!(bottom <= height - reserved);
+    }
     for (_, s) in GROUPS {
         for line in s.split('|') {
             if let Some((k, _)) = line.split_once(' ') {

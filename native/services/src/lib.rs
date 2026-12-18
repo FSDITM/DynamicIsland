@@ -62,6 +62,12 @@ pub struct Wx {
     pub hint: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyChange {
+    Language { code: String, name: String },
+    Caps(bool),
+}
+
 #[derive(Clone, Default)]
 pub struct State {
     pub title: String,
@@ -70,6 +76,8 @@ pub struct State {
     pub weather: String,
     pub vpn_info: String,
     pub chip: String,
+    pub keyboard: Option<(Instant, KeyChange)>,
+    pub caps_on: bool,
     pub playing: bool,
     pub can_seek: bool,
     pub charging: bool,

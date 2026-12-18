@@ -114,7 +114,12 @@ impl Motion {
             } else {
                 delta.abs().sqrt().max(0.36)
             };
-            self.duration = seconds * distance / speed;
+            let factor = match c.str("motionStyle") {
+                "Fast" => 0.68,
+                "None" => 0.,
+                _ => 1.,
+            };
+            self.duration = seconds * distance / speed * factor;
         }
         if self.current == goal {
             return (goal, false);
@@ -263,4 +268,14 @@ fn width_leads_opening_and_height_leads_closing() {
         }
         assert_eq!(frames, if mode == Mode::Player { 25 } else { 20 });
     }
+}
+
+#[test]
+fn no_motion_reaches_the_final_size_on_first_frame() {
+    let mut cfg = crate::config::defaults();
+    cfg["motionStyle"] = serde_json::json!("None");
+    let mut motion = Motion::start(&cfg);
+    let (frame, active) = motion.step(&cfg, Mode::Player, 0., (185., 38.), true);
+    assert_eq!(frame, [450., 132., 0., 1., 1.]);
+    assert!(!active);
 }

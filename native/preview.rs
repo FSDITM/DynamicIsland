@@ -74,6 +74,10 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
         media.battery = Some(90);
         cfg["restWidth"] = json!(185);
     }
+    if let Ok(style) = std::env::var("DI_KEY_STYLE") {
+        cfg["keyStyle"] = json!(style);
+        cfg["restWidth"] = json!(185);
+    }
     let transition = std::env::var_os("DI_MOTION").is_some();
     if transition {
         cfg["restWidth"] = json!(185);
@@ -99,6 +103,11 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
         "tools",
         "rest",
         "notch",
+        "lang-ru",
+        "lang-en",
+        "caps-on",
+        "caps-off",
+        "caps-player",
     ];
     let mut animated = View::default();
     let count = if transition { 90 } else { names.len() };
@@ -113,6 +122,8 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
                 _ => (Mode::Rest, cfg.n("restWidth") as u32, 38),
             },
             9 => (Mode::Notch, 190, 7),
+            10..=13 => (Mode::Rest, cfg.n("restWidth") as u32, 38),
+            14 => (Mode::Player, 450, 132),
             _ => (
                 Mode::Panel,
                 cfg.n("panelWidth") as u32,
@@ -120,7 +131,7 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
             ),
         };
         let mut view = View {
-            tab: i.min(7),
+            tab: if i == 14 { 0 } else { i.min(7) },
             notes: [("План релиза", "Заметки"), ("Купить кофе", "Задачи"), ("Темы для виджета", "Идеи")]
                 .iter()
                 .enumerate()
@@ -176,7 +187,17 @@ unsafe fn frames(dir: &std::path::Path) -> Res<()> {
         }));
         let rect = Rect(width as f32 / (2. * scale as f32) - w / 2., if liquid_style { 0. } else { 10. }, w, h);
         let outline = liquid_style.then(|| liquid::outline(rect, cfg.n("cornerRadius")));
+        let mut sample;
+        let media = if i >= 10 {
+            sample = media.clone();
+            sample.keyboard = Some((Instant::now(), keyboard::sample(if i == 14 { 2 } else { i - 10 })));
+            view.key_opacity = 1.;
+            &sample
+        } else {
+            &media
+        };
         let data = Data {
+            media,
             shape: outline.as_deref(),
             ..data
         };

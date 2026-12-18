@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod config;
 mod gpu;
+mod keyboard;
 mod liquid;
 mod motion;
 mod platform;
@@ -926,6 +927,7 @@ impl App {
                     || matches!(self.mode, Mode::Panel | Mode::Player)
                     || self.motion.closing()
             });
+            let key = keyboard::Timing::at(now, self.state.keyboard.as_ref(), &self.cfg);
             let mode = if self.hidden || self.watch.full {
                 Mode::Hidden
             } else if self.view.card.is_some() {
@@ -938,7 +940,7 @@ impl App {
                 }
             } else if auto && !self.edge_open {
                 Mode::Hidden
-            } else if self.watch.notch {
+            } else if self.watch.notch && key.opacity == 0. && !key.moving {
                 if self.cfg.str("collapsedLook") == "Hidden" {
                     Mode::Hidden
                 } else {
@@ -947,6 +949,15 @@ impl App {
             } else {
                 Mode::Rest
             };
+            let key_opacity = if matches!(mode, Mode::Rest | Mode::Player | Mode::Panel) {
+                key.opacity
+            } else {
+                0.
+            };
+            if self.view.key_opacity != key_opacity {
+                self.view.key_opacity = key_opacity;
+                self.dirty = true;
+            }
             if mode != self.mode {
                 self.collapsed = matches!(mode, Mode::Rest | Mode::Hidden | Mode::Notch)
                     .then_some(now);
@@ -982,7 +993,8 @@ impl App {
                 };
                 let ([w, h, y, fade, reveal], moving) = self.motion.step(&self.cfg, mode, dt, motion::rest_size(&self.cfg, &self.state), self.notch_style());
                 self.rect = self.stage.rect(w, h, y);
-                active = moving;
+                active = moving
+                    || (key.moving && matches!(mode, Mode::Rest | Mode::Player | Mode::Panel));
                 last = now;
                 let rad = self.cfg.n("cornerRadius").min(h / 2.).min(w / 2.);
                 let visible = mode != Mode::Hidden && fade > 0.01;
@@ -1048,6 +1060,7 @@ impl App {
                 let poll = if auto { 40 } else if inside { 32 } else { 330 };
                 tick.min(Instant::now() + D::from_millis(poll))
             };
+            let deadline = key.wake.map_or(deadline, |at| deadline.min(at));
             let wait = deadline
                 .saturating_duration_since(Instant::now())
                 .as_micros()

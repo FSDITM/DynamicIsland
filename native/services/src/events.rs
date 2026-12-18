@@ -12,7 +12,7 @@ use std::{
 };
 use tungstenite::{protocol::WebSocketConfig, Message, WebSocket};
 use windows::Win32::{
-    Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME},
+    Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME, LOCALE_SNATIVELANGUAGENAME},
     System::Com::CoTaskMemFree,
     UI::{
         Input::KeyboardAndMouse::{GetKeyState, GetKeyboardLayout, VK_CAPITAL},
@@ -238,6 +238,22 @@ fn steam(previous: &mut Option<u64>) -> String {
         String::new()
     }
 }
+fn language(lang: u32) -> Option<KeyChange> {
+    let field = |key| {
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetLocaleInfoW(lang, key, Some(&mut buf)) };
+        (len > 1).then(|| String::from_utf16_lossy(&buf[..len as usize - 1]))
+    };
+    let code = field(LOCALE_SISO639LANGNAME)?.to_uppercase();
+    let raw = field(LOCALE_SNATIVELANGUAGENAME).unwrap_or_default();
+    let mut chars = raw.chars();
+    let name = match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    };
+    Some(KeyChange::Language { code, name })
+}
+
 pub(super) fn run(h: Hub, rx: Rx, _: Tx) {
     let mut last_layout = None;
     let mut last_caps = None;
@@ -246,23 +262,19 @@ pub(super) fn run(h: Hub, rx: Rx, _: Tx) {
     let mut next_steam = next;
     let mut watcher = None;
     while !h.stopped() {
+        let mut change = None;
+        let mut caps_update = None;
         if h.enabled("eventCaps") {
             let caps = unsafe { GetKeyState(VK_CAPITAL.0 as i32) } & 1 != 0;
-            if last_caps.replace(caps).is_some_and(|old| old != caps) {
-                h.card(
-                    if caps {
-                        "Caps Lock включён"
-                    } else {
-                        "Caps Lock выключен"
-                    },
-                    "",
-                    1.4,
-                )
+            let previous = last_caps.replace(caps);
+            if previous != Some(caps) {
+                caps_update = Some(caps);
+                if previous.is_some() {
+                    change = Some(KeyChange::Caps(caps));
+                }
             }
-            h.chip(60, if caps { "CAPS" } else { "" });
-        } else {
-            last_caps = None;
-            h.chip(60, "");
+        } else if last_caps.take().is_some() {
+            caps_update = Some(false);
         }
         if h.enabled("eventLayout") {
             unsafe {
@@ -273,23 +285,22 @@ pub(super) fn run(h: Hub, rx: Rx, _: Tx) {
                     .replace((hwnd, lang))
                     .is_some_and(|(prev, key)| prev == hwnd && key != lang)
                 {
-                    let mut result = [0u16; 16];
-                    let len = GetLocaleInfoW(lang, LOCALE_SISO639LANGNAME, Some(&mut result));
-                    if len > 1 {
-                        h.card(
-                            &format!(
-                                "Раскладка: {}",
-                                String::from_utf16_lossy(&result[..len as usize - 1])
-                                    .to_uppercase()
-                            ),
-                            "",
-                            1.2,
-                        )
-                    }
+                    change = language(lang).or(change);
                 }
             }
         } else {
             last_layout = None;
+        }
+        // Состояние клавиатуры не должно ждать в очереди системных уведомлений.
+        if change.is_some() || caps_update.is_some() {
+            h.update(|s| {
+                if let Some(on) = caps_update {
+                    s.caps_on = on;
+                }
+                if let Some(event) = change {
+                    s.keyboard = Some((Instant::now(), event));
+                }
+            });
         }
         if Instant::now() >= next {
             let enabled = h.enabled("eventMicCam");
@@ -420,6 +431,15 @@ pub(super) fn obs(h: Hub, rx: Rx, _: Tx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_language_names_for_key_badges() {
+        for (locale, short, native) in [(0x0419, "RU", "Русский"), (0x0409, "EN", "English")] {
+            assert_eq!(language(locale), Some(KeyChange::Language {
+                code: short.into(), name: native.into()
+            }));
+        }
+    }
+
     #[test]
     fn file_events() {
         assert!(partial(Path::new("x.CRDOWNLOAD")));
