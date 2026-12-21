@@ -251,7 +251,19 @@ mod tests {
             let Event::Files(received) = rx.try_recv().unwrap() else {
                 panic!("Нет файлов")
             };
-            assert_eq!(received, list);
+            // Windows may spell the same temporary profile with its 8.3 alias
+            // (for example RUNNER~1) when the shell marshals a drop payload.
+            // Compare canonical paths so the test checks the file contract,
+            // not the casing or alias form chosen by the runner.
+            let normalize = |path: &str| {
+                fs::canonicalize(path)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+            };
+            let received_normalized: Vec<_> = received.iter().map(|p| normalize(p)).collect();
+            let expected_normalized: Vec<_> = list.iter().map(|p| normalize(p)).collect();
+            assert_eq!(received_normalized, expected_normalized);
             assert!(list.iter().all(|p| fs::read_to_string(p).unwrap() == "ok"));
         }
     }
