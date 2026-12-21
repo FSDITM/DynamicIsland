@@ -1,53 +1,110 @@
 <div align="center">
-  <img src="docs/app-icon.png" width="128" alt="DynamicIsland">
+  <img src="docs/app-icon.png" width="132" alt="DynamicIsland">
   <h1>DynamicIsland</h1>
-  <p><strong>Живой остров для Windows</strong> с плеером, заметками, буфером и быстрыми инструментами.</p>
-  <p>Плавная DirectComposition-анимация, управление медиа и аккуратный интерфейс, который не мешает работе.</p>
+  <p><strong>Живой слой Windows для музыки, заметок и ежедневных инструментов.</strong></p>
+  <p>Остров, чёлка и капсула раскрываются поверх работы, когда нужны, и спокойно исчезают в остальное время.</p>
   <p>
-    <a href="https://github.com/FSDITM/DynamicIsland/releases/latest"><img src="https://img.shields.io/github/v/release/FSDITM/DynamicIsland?style=for-the-badge&logo=github&label=релиз" alt="Последний релиз"></a>
-    <a href="https://github.com/FSDITM/DynamicIsland/releases/latest"><img src="https://img.shields.io/github/downloads/FSDITM/DynamicIsland/total?style=for-the-badge&logo=windows&label=скачиваний" alt="Скачивания"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/FSDITM/DynamicIsland?style=for-the-badge&label=лицензия" alt="MIT"></a>
+    <a href="https://github.com/FSDITM/DynamicIsland/releases/latest"><img src="https://img.shields.io/github/v/release/FSDITM/DynamicIsland?style=flat-square&logo=github&label=release" alt="Latest release"></a>
+    <a href="https://github.com/FSDITM/DynamicIsland/releases/latest"><img src="https://img.shields.io/github/downloads/FSDITM/DynamicIsland/total?style=flat-square&logo=windows&label=downloads" alt="Downloads"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/FSDITM/DynamicIsland?style=flat-square&label=MIT" alt="MIT license"></a>
+    <a href="https://github.com/FSDITM/DynamicIsland/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/FSDITM/DynamicIsland/release.yml?style=flat-square&logo=github-actions&label=build" alt="Build status"></a>
   </p>
-  <p><a href="https://github.com/FSDITM/DynamicIsland/releases/latest">Скачать 3.0.0</a> · <a href="#возможности-30">Что нового</a> · <a href="#сборка">Собрать из исходников</a> · <a href="CHANGELOG.md">История версий</a></p>
+  <p><a href="https://github.com/FSDITM/DynamicIsland/releases/latest"><strong>Скачать 3.0.0</strong></a> · <a href="#три-формы">Три формы</a> · <a href="#галерея">Галерея</a> · <a href="#сборка">Сборка</a></p>
 </div>
 
-![Плеер DynamicIsland с обложкой, прогрессом и управлением треками](docs/banner.png)
+<p align="center">
+  <img src="docs/island.gif" width="86%" alt="Анимация раскрытия DynamicIsland с плеером">
+</p>
+
+## Что это
+
+DynamicIsland — нативный оверлей для Windows на Rust, Direct3D 12 и DirectComposition. Он живёт у края экрана, показывает нужное состояние одним взглядом и не превращается в ещё одно большое окно.
+
+## Три формы
+
+| Остров | Чёлка | Капсула |
+| --- | --- | --- |
+| Полноценная панель с часами, погодой, музыкой и вкладками. | Тонкая полоска для спокойного режима и фоновых статусов. | Компактная форма для плеера и быстрых действий во время работы. |
+
+Форму можно менять из трея или сочетанием `Ctrl+Alt+L`. Положение сверху или снизу, ширина, высота, скругление, тень, прозрачность и тема настраиваются отдельно. В режиме «Авто» остров сам подстраивается под частоту выбранного монитора.
+
+<p align="center">
+  <img src="docs/banner.png" width="48%" alt="Плеер в раскрытом острове">
+  <img src="docs/tabs/today.png" width="48%" alt="Главная вкладка DynamicIsland">
+</p>
+
+## Галерея
+
+### Музыка без рывков
+
+Плеер переживает короткую потерю медиасессии Windows при переключении трека. Название появляется сразу, обложка загружается отдельно, устаревшие ответы отбрасываются, а часы и погода не вспыхивают между песнями. Быстрые `next/prev` отвечают с первого кадра.
+
+<p align="center">
+  <img src="docs/tabs/controls.png" width="31%" alt="Управление громкостью и микрофоном">
+  <img src="docs/tabs/weather.png" width="31%" alt="Прогноз погоды">
+  <img src="docs/tray-menu.png" width="31%" alt="Меню DynamicIsland в трее">
+</p>
+
+### Все рабочие инструменты рядом
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/tabs/clipboard.png" width="100%" alt="История буфера"><br><sub><b>Буфер</b><br>Текст, изображения и файлы</sub></td>
+    <td align="center"><img src="docs/tabs/shelf.png" width="100%" alt="Полка файлов"><br><sub><b>Полка</b><br>Перетащи и забери позже</sub></td>
+    <td align="center"><img src="docs/tabs/text.png" width="100%" alt="Текстовые инструменты"><br><sub><b>Текст</b><br>Раскладка, JSON и QR</sub></td>
+    <td align="center"><img src="docs/tabs/tools.png" width="100%" alt="Инструменты захвата"><br><sub><b>Инструменты</b><br>Снимок, OCR, видео и GIF</sub></td>
+  </tr>
+</table>
+
+### Заметки как отдельное рабочее место
+
+Папки, автосохранение через 700 мс, маркер, списки задач, масштаб, закрепление поверх окон и аккуратное меню «Ещё». Состояние сохранения видно прямо в редакторе.
+
+<p align="center">
+  <img src="docs/note-editor.png" width="48%" alt="Редактор заметок DynamicIsland">
+  <img src="docs/note-menu.png" width="48%" alt="Меню редактора заметок">
+</p>
+
+### Скрытие в приложениях
+
+Открой в трее пункт **«Скрытие в приложениях…»**, найди программу по названию или `.exe` и выбери режим. Остров можно скрыть полностью или оставить тонкую полоску. Список действует на все окна с таким именем, а служебные окна Windows фильтруются.
+
+<p align="center">
+  <img src="docs/app-picker.png" width="48%" alt="Выбор приложений для скрытия острова">
+  <img src="docs/behavior.png" width="48%" alt="Настройки поведения и частоты кадров">
+</p>
+
+### Настройка внешнего вида
+
+Тёмная и светлая тема, палитра с прозрачностью, акцент из обложки, предпросмотр трёх состояний, поиск параметров и управление с клавиатуры.
+
+<p align="center">
+  <img src="docs/settings.png" width="48%" alt="Настройки внешнего вида">
+  <img src="docs/palette.png" width="48%" alt="Палитра DynamicIsland">
+</p>
 
 ## Возможности 3.0
 
-- Плеер, обложка, прогресс и быстрые `next/prev` без вспышки часов или погоды при смене трека.
-- Цель отрисовки 120 FPS с режимом «Авто» и паузой в покое.
-- Вкладки для буфера, полки, текста, заметок, управления, погоды и инструментов.
-- Новый редактор заметок с папками, автосохранением, маркером, задачами, масштабом и закреплением.
-- Красивый выбор приложений для скрытия острова с поиском, иконками и режимами «Полоска» или «Скрыть».
-- Иконка заката и звуковой волны во всех размерах Windows, в трее, настройках и установщике.
-- Снимки, запись экрана, GIF, OCR, QR, быстрые команды и системные сочетания клавиш.
+- Цель отрисовки 120 FPS, режимы 60, 120 и «Авто», кэш Direct2D и пауза в покое.
+- Плеер, обложки, прогресс, текст песни и управление системной медиасессией.
+- Буфер обмена, полка файлов, исправление раскладки, форматирование JSON и QR-коды.
+- Заметки, таймеры, напоминания, закрепление и быстрый поиск по настройкам.
+- Снимки экрана, OCR, распознавание QR, запись видео и GIF.
+- Погода по часам, осадки, ветер, закат и акцент, который меняется вместе с обложкой.
+- Горячие клавиши, трей, сквозной режим, автозапуск и повторное открытие настроек.
+- Новая иконка заката и звуковой волны во всех размерах Windows, в EXE, трее и установщике.
 
 ## Установка
 
-Для версии 3.0.0 нужны Windows 10 x64 от сборки 19041 или Windows 11, поддержка Direct3D 12 и Microsoft Visual C++ Redistributable x64.
-В исполняемый файл встроены шрифты Rubik и иллюстрации. Если Visual C++ Redistributable ещё не установлен, его можно взять на [странице Microsoft](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+Для версии 3.0.0 нужны Windows 10 x64 от сборки 19041 или Windows 11, Direct3D 12 и Microsoft Visual C++ Redistributable x64. Если runtime ещё не установлен, скачай [официальный пакет Microsoft](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 
-- **Установщик** `DynamicIsland-3.0.0-setup.exe` устанавливает программу для текущего пользователя и добавляет ярлык в меню «Пуск». Установщик не подписан.
-- **Архив** `DynamicIsland-3.0.0-win-x64.zip` можно распаковать в отдельную папку и запустить `DynamicIsland.exe`.
+- **Установщик** [DynamicIsland-3.0.0-setup.exe](https://github.com/FSDITM/DynamicIsland/releases/download/v3.0.0/DynamicIsland-3.0.0-setup.exe) ставит программу для текущего пользователя и добавляет ярлык в меню «Пуск».
+- **Portable** [DynamicIsland-3.0.0-win-x64.zip](https://github.com/FSDITM/DynamicIsland/releases/download/v3.0.0/DynamicIsland-3.0.0-win-x64.zip) распаковывается в отдельную папку и запускается через `DynamicIsland.exe`.
+- Контрольные суммы лежат в [DynamicIsland-3.0.0-SHA256.txt](https://github.com/FSDITM/DynamicIsland/releases/download/v3.0.0/DynamicIsland-3.0.0-SHA256.txt).
 
-При обновлении через установщик закройте остров через «Выйти» в трее.
-При повторном запуске EXE открываются настройки уже работающего экземпляра.
+При обновлении через установщик закрой остров через «Выйти» в трее. При повторном запуске EXE открываются настройки уже работающего экземпляра.
 
-## Остров и трей
-
-<p align="center">
-  <img src="docs/tabs/today.png" width="65%" alt="Главная без музыки">
-  <img src="docs/tray-menu.png" width="30%" alt="Меню значка в трее">
-</p>
-
-Нажмите на значок в трее левой или правой кнопкой мыши. Верхняя строка открывает настройки.
-Из меню можно показать или скрыть остров, переключиться между чёлкой и капсулой,
-сделать снимок, начать или остановить запись, открыть буфер обмена и заметки.
-
-В сквозном режиме остров виден, а нажатия получает окно под ним. Вернуть
-управление можно в том же меню. В обычном режиме мышь реагирует только на саму
-фигуру острова. Тень пропускает нажатия.
+## Быстрые клавиши
 
 | Действие | Сочетание по умолчанию |
 | --- | --- |
@@ -60,103 +117,11 @@
 | Взять цвет с экрана | `Ctrl+Alt+C` |
 | Вставить без оформления | `Ctrl+Alt+V` |
 
-Если сочетание занято, выберите другое в разделе «Горячие клавиши».
-В меню показываются только доступные сочетания.
-
-## Вкладки
-
-| Вкладка | Что можно сделать |
-| --- | --- |
-| [Буфер обмена](docs/tabs/clipboard.png) | Найти и вставить текст, изображение или файл из истории. |
-| [Полка](docs/tabs/shelf.png) | Перетащить файлы на остров, затем забрать их по одному или все сразу. |
-| [Текст](docs/tabs/text.png) | Исправить раскладку, сменить регистр, оформить JSON или создать QR-код. |
-| [Заметки](docs/tabs/notes.png) | Разложить заметки по папкам, запустить таймер и создать напоминание. |
-| [Управление](docs/tabs/controls.png) | Проверить подключение, настроить громкость и управлять микрофоном. |
-| [Погода](docs/tabs/weather.png) | Посмотреть прогноз по часам, осадки, ветер и время заката. |
-| [Инструменты](docs/tabs/tools.png) | Сделать снимок, прочитать текст с экрана, записать видео или GIF. |
-
-## Редактор заметок
-
-Откройте «Заметки» в трее и нажмите «Новая». В верхнем левом углу
-выбирается папка, справа можно закрепить окно поверх других или открыть меню «Ещё».
-Редактор сохраняет изменения через 700 мс после последней правки и при закрытии окна.
-Состояние сохранения видно справа от инструментов форматирования.
-
-<p align="center">
-  <img src="docs/note-editor.png" width="49%" alt="Заметка в светлой теме с выделением текста и списком задач">
-  <img src="docs/note-menu.png" width="49%" alt="Меню редактора в тёмной теме">
-</p>
-
-| Действие | Сочетание |
-| --- | --- |
-| Создать, сохранить или закрыть заметку | `Ctrl+N`, `Ctrl+S`, `Ctrl+W` |
-| Переместить в папку | `Ctrl+Shift+M` |
-| Закрепить поверх окон | `Ctrl+Shift+P` |
-| Выделить маркером | `Ctrl+Shift+H` |
-| Поставить отметку задачи | `Ctrl+Enter` |
-| Открыть «Ещё» или контекстное меню | `F10`, `Shift+F10` |
-| Перейти на панель инструментов и обратно | `F6` |
-| Изменить масштаб или вернуть 100% | `Ctrl++`, `Ctrl+−`, `Ctrl+0` |
-
-## Настройки
-
-### Скрытие в приложениях
-
-В трее нажмите **«Скрытие в приложениях…»** или откройте
-**Настройки → Поведение → Выбрать приложения**. В начале списка видны
-запущенные программы. Поиск работает по названию и имени файла. Если программы
-нет в списке, нажмите «Добавить .exe» или введите её имя полностью.
-
-<p align="center">
-  <img src="docs/behavior.png" width="49%" alt="Выбор приложений и частоты анимации">
-  <img src="docs/app-picker.png" width="49%" alt="Поиск и выбор приложений с переключателем вида острова">
-</p>
-
-Выберите **«Полоска»** или **«Скрыть»** и нажмите **«Применить»**. Правило
-включится, когда окно выбранной программы перекроет место острова. Оно действует
-на все окна с таким именем EXE. Чтобы отключить правило, очистите выбор и примените
-его. Полноэкранный режим настраивается отдельно.
-
-В окне выбора `Ctrl+F` переводит фокус в поиск, стрелки перемещают выделение,
-`Пробел` меняет отметку, `Ctrl+Enter` применяет список, а `Esc` отменяет правки.
-
-### Плавность
-
-В разделе **Поведение → Частота анимации** доступны 60 FPS, 120 FPS и «Авто».
-По умолчанию цель отрисовки — 120 кадров/с. «Авто» использует частоту выбранного
-монитора. Экран на 60 Гц показывает максимум 60 разных кадров в секунду.
-В неподвижном состоянии остров ждёт событий. Пункт «Содержимое → Частота кадров»
-показывает скорость отрисовки во время движения.
-
-### Внешний вид
-
-В разделе «Внешний вид» переключайте режимы предпросмотра, чтобы сразу видеть,
-как меняются пропорции острова. Ползунок показывает результат во время движения
-и сохраняет значение после отпускания. Расположение у верхнего или нижнего края
-и монитор выбираются в разделе «Расположение».
-
-<p align="center">
-  <img src="docs/settings.png" width="49%" alt="Внешний вид и предпросмотр">
-  <img src="docs/settings-search.png" width="49%" alt="Поиск по слову «цвет»">
-</p>
-
-Нажмите `Ctrl+F` для поиска. Найденные параметры можно менять прямо в выдаче.
-В палитре доступны коды `#RRGGBB` и `#AARRGGBB`. Для значков и эквалайзера есть режим «Авто».
-
-<p align="center">
-  <img src="docs/palette.png" width="49%" alt="Выбор оттенка и прозрачности">
-  <img src="docs/settings-hotkeys.png" width="49%" alt="Горячие клавиши">
-</p>
-
-По умолчанию параметры хранятся в `%APPDATA%\DynamicIsland\settings.json`.
-Если рядом с EXE уже есть `DynamicIsland.settings.json`, приложение использует его.
-Кнопка «Файл настроек» открывает текущий файл.
+Занятое сочетание можно заменить в разделе «Горячие клавиши». В меню трея показываются только доступные команды.
 
 ## Сборка
 
-Установите [Rust stable](https://rustup.rs/) для `x86_64-pc-windows-msvc`,
-Visual Studio Build Tools с компонентами C++ и Windows SDK.
-Выполните из корня репозитория в PowerShell.
+Установи [Rust stable](https://rustup.rs/) для `x86_64-pc-windows-msvc`, Visual Studio Build Tools с компонентами C++ и Windows SDK. Выполни из корня репозитория в PowerShell.
 
 ```powershell
 cargo fmt --all -- --check
@@ -165,66 +130,22 @@ cargo build --release --locked
 .\target\release\DynamicIsland.exe --settings
 ```
 
-| Параметр запуска | Результат |
-| --- | --- |
-| `--settings` | Открывает настройки при запуске или активирует существующее окно. |
-| `--snapshot <папка>` | Рисует состояния интерфейса в PNG на тестовых данных. |
-| `--mediatest` | Проверяет выбор плеера, позицию и смену трека при временной потере медиасессии. |
-| `--featuretest <новый файл>` | Записывает отчёт о проверке инструментов в новый файл. |
+Для установщика нужен [Inno Setup 6](https://jrsoftware.org/isdl.php):
 
-Для сборки установщика запустите `ISCC.exe installer\DynamicIsland.iss` из
-[Inno Setup 6](https://jrsoftware.org/isdl.php) после `cargo build --release --locked`.
-Готовый файл появится в `dist`. Версия берётся из ресурсов EXE, которые собираются
-по [Cargo.toml](Cargo.toml).
+```powershell
+ISCC.exe installer\DynamicIsland.iss
+```
 
-### Проверка переключения треков
-
-`cargo test --workspace --release --locked both_themes_keep_player_controls` проверяет 90 кадров
-перехода туда и обратно в каждой теме. Для записи этих кадров в PNG задайте
-`$env:DI_MOTION = "tracks"` и запустите `DynamicIsland.exe --snapshot <папка>`.
-После проверки очистите параметр командой `$env:DI_MOTION = $null`.
-
-Для проверки кнопок через Windows используйте
-`cargo test --workspace --release --locked windows_next_previous_with_temporary_blanks -- --ignored --nocapture`.
-Тест создаёт беззвучную медиасессию, на 140 мс убирает метаданные при смене песни
-и проверяет доставку повторных нажатий. Команды отправляются только тестовой сессии.
-
-Значок приложения и все 11 его размеров для Windows можно пересобрать
-командой `python scripts/app_icon.py` с установленными NumPy и Pillow.
-Для обычной сборки EXE Python не требуется.
-
-### Проверка отрисовки
-
-Для отдельного замера запустите `cargo test --release --locked --bin DynamicIsland bench::desktop_motion -- --ignored --nocapture`.
-На несколько секунд появится тестовый остров с вымышленным треком.
-В `target/frames-<PID>.csv` сохраняются интервалы между началами кадров по
-меткам `us` и время отрисовки, обновления области окна и тени в микросекундах.
-Замер не включает частоту физической развёртки дисплея.
-
-Команда `cargo test --release --locked --bin DynamicIsland bench::desktop_app_rule -- --ignored`
-проверяет поведение острова при перекрытии тестовым окном. Список приложений
-для проверки существует только в памяти. Оба теста требуют рабочего стола Windows.
-
-### Устройство проекта
+## Структура проекта
 
 - `native/main.rs`, `platform.rs` и `platform/tray.rs` управляют окнами, вводом и треем.
-- `native/gpu.rs` рисует через Direct3D 12, DirectComposition, Direct2D и DirectWrite.
-- `native/passive.rs` выводит тень и обеспечивает сквозной режим.
-- `native/ui/`, `motion.rs` и `prefs.rs` отвечают за вкладки, анимацию и настройки.
-- `native/services/`, `capture/` и `tools/` содержат фоновые службы и инструменты.
-- Из `src/DynamicIsland.App/Resources` сборка использует значок и шрифты.
+- `native/gpu.rs`, `native/motion.rs` и `native/ui/` отвечают за Direct3D 12, DirectComposition, анимацию и вкладки.
+- `native/prefs.rs` и `native/tools/` содержат настройки, редактор заметок и инструменты захвата.
+- `native/services/` и `native/capture/` обслуживают медиасессию, погоду, уведомления, буфер и полку.
+- `src/DynamicIsland.App/Resources` хранит иконку и шрифты Rubik, встроенные в EXE.
 
-## Благодарности
+## Лицензия и благодарности
 
-Идея и первая реализация — [DynamicWin](https://github.com/FlorianButz/DynamicWin)
-Флориана Бутца. Исходники оригинала были удалены из репозитория в октябре
-2025 года; этот проект написан заново, но начался с изучения того кода.
+Проект распространяется по [MIT License](LICENSE). Идея и первая реализация — [DynamicWin](https://github.com/FlorianButz/DynamicWin). Шрифт [Rubik](https://github.com/googlefonts/rubik) используется по SIL Open Font License.
 
-Шрифт [Rubik](https://github.com/googlefonts/rubik) — Hubert and Fischer, Cyreal,
-SIL Open Font License.
-
-<br>
-
-<div align="center">
-<sub><a href="LICENSE">MIT</a></sub>
-</div>
+<p align="center"><sub>Сделано для Windows, чтобы нужное было рядом, а рабочий стол оставался чистым.</sub></p>
