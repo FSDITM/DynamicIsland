@@ -166,11 +166,11 @@ impl Paint<'_> {
     }
 
     pub(super) fn transport(&mut self, r: R, kind: &str, playing: bool) {
-        let over = self.over(r);
+        let level = self.response(kind, self.over(r));
         let (cx, cy) = (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5);
         let side = r.2.min(r.3);
         if kind == "play" {
-            let radius = side * (if over { 0.50 } else { 0.465 });
+            let radius = side * (0.465 + level * 0.035);
             self.dot(cx, cy, radius, self.fg);
             let ink = if self.light { 0xffffffff } else { 0xff121318 };
             if playing {
@@ -186,8 +186,13 @@ impl Paint<'_> {
                 self.play_triangle(cx + side * 0.026, cy, side * 0.424, 1., ink);
             }
         } else {
-            if over {
-                self.dot(cx, cy, side * 0.47, self.hover);
+            if level > 0. {
+                self.dot(
+                    cx,
+                    cy,
+                    side * (0.425 + 0.045 * level),
+                    blend(alpha(self.hover, 0), self.hover, level),
+                );
             }
             let dir = if kind == "prev" { -1. } else { 1. };
             for offset in [-0.125, 0.125] {
@@ -277,6 +282,7 @@ impl Paint<'_> {
                 c => c,
             };
             let t = if cfg.on("animateEqualizer") {
+                *self.media_motion = true;
                 phase
             } else {
                 0.5
@@ -305,6 +311,7 @@ impl Paint<'_> {
             self.marquee(left, ty + 32., avail, 11., lyric)
         }
         if seek {
+            *self.media_motion |= m.playing && scrub.is_none() && m.position() < m.duration;
             let pos = scrub
                 .map_or_else(|| m.position(), |v| v * m.duration)
                 .clamp(0., m.duration);
@@ -320,7 +327,8 @@ impl Paint<'_> {
             if right > x {
                 let rect = R(x, y - 11., right - x, 22.);
                 let engaged = m.can_seek && (scrub.is_some() || self.over(rect));
-                let width = if engaged { 6. } else { 4. };
+                let level = self.response("seek", engaged);
+                let width = 4. + 2. * level;
                 let progress = (right - x) * (pos / m.duration);
                 self.fill(
                     R(x, y - width / 2., right - x, width),
@@ -332,8 +340,8 @@ impl Paint<'_> {
                     width / 2.,
                     self.accent,
                 );
-                if engaged {
-                    self.dot(x + progress, y, 5., self.fg);
+                if level > 0. {
+                    self.dot(x + progress, y, 5. * level, self.fg);
                 }
                 if m.can_seek {
                     self.hit(rect, "seek")

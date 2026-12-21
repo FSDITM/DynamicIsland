@@ -501,6 +501,7 @@ fn symbol(c: &mut Canvas, op: &str, y: f32, ink: u32, state: MenuState) {
                 "tab0" => "\u{e80f}",
                 "tab1" => "\u{e77f}",
                 "tab4" => "\u{e70b}",
+                "apps" => "\u{e71d}",
                 "quit" => "\u{e7e8}",
                 _ => GEAR,
             };

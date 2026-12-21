@@ -132,6 +132,8 @@ impl Paint<'_> {
             let cell = R(left + step * i as f32, 5., step, 32.);
             let cx = cell.0 + step / 2.;
             let hover = self.over(cell);
+            let id = format!("tab{i}");
+            let level = self.response(&id, hover);
             if hover {
                 let full = TITLES[i];
                 label = Some(if self.c.measure(full, 11.5, false) + 2. <= status.2 {
@@ -144,23 +146,26 @@ impl Paint<'_> {
                         _ => full,
                     }
                 });
-                if i != tab {
-                    self.fill(R(cell.0 + 1., 7.5, step - 2., 26.), 8., self.surface);
-                }
             }
+            if i != tab && level > 0. {
+                self.fill(
+                    R(cell.0 + 1., 7.5, step - 2., 26.),
+                    8.,
+                    blend(alpha(self.surface, 0), self.surface, level),
+                );
+            }
+            let emphasis = if i == tab { 1. } else { level };
             let ink = if custom != 0 {
-                alpha(custom, if i == tab || hover { 255 } else { 183 })
-            } else if i == tab || hover {
-                self.fg
+                alpha(custom, (183. + 72. * emphasis).round() as u32)
             } else {
-                self.muted
+                blend(self.muted, self.fg, emphasis)
             };
             if let Some(sym) = symbols.next().filter(|_| emoji) {
                 self.c.text(self.rect(cell), sym, 15., 3, CENTER, ink);
             } else {
                 self.symbol(i, cx, cy, ink)
             }
-            self.hit(cell, &format!("tab{i}"));
+            self.hit(cell, &id);
         }
         if let Some(gear) = gear {
             if self.over(gear) {

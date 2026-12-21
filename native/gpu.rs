@@ -146,7 +146,10 @@ impl Gpu {
             self.bridge.ReleaseWrappedResources(slice);
             self.immediate.Flush();
             result?;
-            self.chain.Present(1, DXGI_PRESENT(0)).ok()
+            // The UI's high-resolution clock owns pacing. A sync interval
+            // of zero lets DWM pick the most recent complete frame even if
+            // the island moves between outputs with different refresh rates.
+            self.chain.Present(0, DXGI_PRESENT(0)).ok()
         }
     }
 }
@@ -166,12 +169,29 @@ impl Rect {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LayoutKey {
+    size: u16,
+    style: u8,
+    align: u8,
+    width: u32,
+    height: u32,
+}
+
+/// Keep one recent layout per label. Position, transform and colour are
+/// applied at paint time and do not require new font shaping.
+struct CachedLayout {
+    key: LayoutKey,
+    layout: IDWriteTextLayout,
+}
+
 pub struct Canvas {
     pub rt: ID2D1RenderTarget,
     brush: ID2D1SolidColorBrush,
     factory: IDWriteFactory,
     family: String,
     formats: HashMap<(u16, u8, u8), IDWriteTextFormat>,
+    layouts: HashMap<String, CachedLayout>,
     fonts: Option<Rc<IslandFonts>>,
     pub alpha: f32,
     // Кисти привязаны к текущей поверхности, сбрасываются вместе с Canvas.
@@ -180,7 +200,7 @@ pub struct Canvas {
     sky_shade: RefCell<Option<ID2D1LinearGradientBrush>>,
     gradients: RefCell<HashMap<(u32, u32), ID2D1LinearGradientBrush>>,
     /// Последняя измеренная строка: бегущий текст меряется каждый кадр.
-    measured: RefCell<HashMap<(String, u32, bool), f32>>,
+    measured: RefCell<HashMap<String, (u32, bool, f32)>>,
     /// Segoe Fluent Icons есть не на всех Windows 10.
     icons: &'static str,
 }
@@ -312,6 +332,7 @@ impl Canvas {
                 fonts,
                 family: family.to_owned(),
                 formats: HashMap::new(),
+                layouts: HashMap::new(),
                 alpha: 1.,
                 rounded_image: RefCell::default(),
                 light_wash: RefCell::default(),
@@ -517,28 +538,48 @@ impl Canvas {
             if r.2 < 2. || r.3 < 2. || text.is_empty() {
                 return;
             }
-            let Ok(font) = self
-                .font((size * 10.).round() as u16, style, align)
-                .cloned()
-            else {
+            let key = LayoutKey {
+                size: (size * 10.).round() as u16,
+                style,
+                align,
+                width: r.2.to_bits(),
+                height: r.3.to_bits(),
+            };
+            self.color(color);
+            let origin = windows_numerics::Vector2 { X: r.0, Y: r.1 };
+            let options = D2D1_DRAW_TEXT_OPTIONS_CLIP
+                | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+                | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP;
+            let cacheable = text.len() <= 256 && style != 4;
+            if cacheable {
+                if let Some(item) = self.layouts.get(text).filter(|e| e.key == key) {
+                    self.rt
+                        .DrawTextLayout(origin, &item.layout, &self.brush, options);
+                    return;
+                }
+            }
+            let Ok(font) = self.font(key.size, style, align).cloned() else {
                 return;
             };
-            let utf: Vec<u16> = text
-                .chars()
-                .take(512)
-                .map(|c| if c.is_control() && style != 4 { ' ' } else { c })
-                .collect::<String>()
-                .encode_utf16()
-                .collect();
-            self.color(color);
-            self.rt.DrawText(
-                &utf,
-                &font,
-                &r.native(),
-                &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
+            let mut utf = Vec::with_capacity(text.len().min(1024));
+            for mut ch in text.chars().take(512) {
+                if ch.is_control() && style != 4 {
+                    ch = ' ';
+                }
+                utf.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+            }
+            let Ok(layout) = self.factory.CreateTextLayout(&utf, &font, r.2, r.3) else {
+                return;
+            };
+            self.rt
+                .DrawTextLayout(origin, &layout, &self.brush, options);
+            if cacheable {
+                if self.layouts.len() >= 256 && !self.layouts.contains_key(text) {
+                    self.layouts.clear();
+                }
+                self.layouts
+                    .insert(text.to_owned(), CachedLayout { key, layout });
+            }
         }
     }
     /// Обложка заполняет квадрат без растяжения. У панорамы сохраняем горизонт.
@@ -796,8 +837,14 @@ impl Canvas {
             let sink = path.Open()?;
             let at = |p: (f32, f32)| windows_numerics::Vector2 { X: p.0, Y: p.1 };
             sink.BeginFigure(at(points[0]), D2D1_FIGURE_BEGIN_FILLED);
-            for p in &points[1..] {
-                sink.AddLine(at(*p));
+            // A Liquid outline is 52 vertices. Batch the COM call without
+            // an extra heap allocation on each contour of the soft shadow.
+            let mut batch = [windows_numerics::Vector2::default(); 64];
+            for chunk in points[1..].chunks(batch.len()) {
+                for (dest, point) in batch.iter_mut().zip(chunk) {
+                    *dest = at(*point);
+                }
+                sink.AddLines(&batch[..chunk.len()]);
             }
             sink.EndFigure(if closed {
                 D2D1_FIGURE_END_CLOSED
@@ -834,9 +881,10 @@ impl Canvas {
         }
     }
     pub fn measure(&self, text: &str, size: f32, bold: bool) -> f32 {
-        let key = (text.to_string(), size.to_bits(), bold);
-        if let Some(width) = self.measured.borrow().get(&key) {
-            return *width;
+        if let Some(&(sz, heavy, width)) = self.measured.borrow().get(text) {
+            if sz == size.to_bits() && heavy == bold {
+                return width;
+            }
         }
         unsafe {
             let family = if self.family.is_empty() {
@@ -878,11 +926,16 @@ impl Canvas {
             };
             let mut m = DWRITE_TEXT_METRICS::default();
             let _ = layout.GetMetrics(&mut m);
-            let mut cache = self.measured.borrow_mut();
-            if cache.len() > 600 {
-                cache.clear()
+            if text.len() <= 256 {
+                let mut cache = self.measured.borrow_mut();
+                if cache.len() >= 512 {
+                    cache.clear()
+                }
+                cache.insert(
+                    text.to_owned(),
+                    (size.to_bits(), bold, m.widthIncludingTrailingWhitespace),
+                );
             }
-            cache.insert(key, m.widthIncludingTrailingWhitespace);
             m.widthIncludingTrailingWhitespace
         }
     }

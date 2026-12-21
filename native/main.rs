@@ -1,9 +1,12 @@
 #![windows_subsystem = "windows"]
+#[cfg(test)]
+mod bench;
 mod config;
 mod gpu;
 mod keyboard;
 mod liquid;
 mod motion;
+mod pacing;
 mod passive;
 mod platform;
 mod prefs;
@@ -247,7 +250,11 @@ impl App {
             .state
             .volume_feedback
             .is_some_and(|t| now < t + D::from_millis(1100));
-        if self.view.card.is_none() && !volume && !self.hidden && !self.watch.full {
+        if self.view.card.is_none()
+            && !volume
+            && !self.hidden
+            && !self.watch.hides_island(&self.cfg)
+        {
             if let Some((card, alarm)) = self.queue.pop_front() {
                 self.until = now + D::from_secs_f32(card.seconds.clamp(1., 60.));
                 self.view.card = Some(card);
@@ -472,16 +479,18 @@ impl App {
                 cfg["runOnStartup"] = json!(!cfg.on("runOnStartup"));
                 self.change(cfg)?
             }
-            "settings" | "city" => {
+            "settings" | "city" | "apps" => {
                 self.services.action("controls", 0.);
                 if !self.prefs.as_ref().is_some_and(Prefs::visible) {
                     self.prefs = Some(Prefs::open(&self.cfg, self.state.dark).map_err(err)?)
                 } else if let Some(prefs) = &mut self.prefs {
                     prefs.activate();
                 }
-                if name == "city" {
-                    if let Some(p) = &mut self.prefs {
-                        p.city()
+                if let Some(p) = &mut self.prefs {
+                    match name {
+                        "city" => p.city(),
+                        "apps" => p.app_picker(&self.cfg),
+                        _ => (),
                     }
                 }
             }
@@ -857,16 +866,19 @@ impl App {
     fn run(&mut self) -> Res<()> {
         let born = Instant::now();
         let mut hover_test = preview::HoverTest::requested();
-        let mut last = born;
-        let mut next = born;
+        let mut clock = pacing::Clock::new(
+            born,
+            pacing::rate(self.cfg.str("frameRate"), self.stage.refresh_hz),
+        );
+        let mut waiter = pacing::Waiter::new();
         let mut tick = born;
         let mut check = born;
         let mut tray_retry = born;
         let mut previous = (-1., -1.);
         let mut minute = -1;
         let mut active = false;
-        let mut count = 0u64;
-        let mut stats = born;
+        let mut stats = pacing::Metrics::default();
+        let mut lyric_at = None;
         let mut system = born;
         SERVICES.with(|slot| slot.replace(Rc::downgrade(&self.services)));
         while !self.quit {
@@ -883,7 +895,7 @@ impl App {
                         tray_retry = Instant::now();
                     }
                     if let Some(p) = &mut self.prefs {
-                        if msg.hwnd != self.window.hwnd {
+                        if p.owns(msg.hwnd) {
                             let mut cfg = self.cfg.clone();
                             if p.handle(&msg, &mut cfg, &self.state.outputs, &self.state.inputs) {
                                 if let Err(e) = self.change(cfg) {
@@ -925,6 +937,10 @@ impl App {
                 self.prefs = None
             }
             let now = Instant::now();
+            if lyric_at.is_some_and(|time| now >= time) {
+                self.dirty = true;
+                lyric_at = None;
+            }
             if now >= tray_retry {
                 // Explorer бывает ещё не готов, когда окно уже создано.
                 let ready = self.window.add_icon();
@@ -947,14 +963,6 @@ impl App {
                             && matches!(self.cfg.str("pillMusic"), "Wide" | "Mini"));
                 minute = t;
                 tick = now + D::from_secs(1);
-                if self.cfg.on("showMetrics") {
-                    self.view.stats = format!(
-                        "{:.1} кадр/с",
-                        count as f32 / stats.elapsed().as_secs_f32().max(0.01)
-                    );
-                    count = 0;
-                    stats = now;
-                }
             }
             if self.view.tab == 5 && matches!(self.mode, Mode::Panel(..)) && now >= system {
                 self.services.refresh_system();
@@ -980,7 +988,7 @@ impl App {
             if before.1 != self.capture.clips().len() && self.view.tab == 1 {
                 self.dirty = true
             }
-            if now >= check {
+            if now >= check || self.watch.needs_initial_scan() {
                 self.watch.poll(self.window.hwnd, &self.stage, &self.cfg);
                 check = now + D::from_millis(250)
             }
@@ -1028,7 +1036,8 @@ impl App {
             } else {
                 self.edge_open = false
             }
-            if inside && !self.hidden && !self.watch.full {
+            let suppressed = self.hidden || self.watch.hides_island(&self.cfg);
+            if inside && !suppressed {
                 self.hover.get_or_insert(now);
             } else {
                 self.hover = None
@@ -1079,7 +1088,7 @@ impl App {
                 keyboard::Timing::at(now, keyboard, &self.cfg)
             };
             self.view.show_volume = volume;
-            let mode = if self.hidden || self.watch.full {
+            let mode = if suppressed {
                 Mode::Hidden
             } else if volume && !matches!(self.mode, Mode::Player | Mode::Panel(..)) {
                 Mode::Rest
@@ -1106,11 +1115,7 @@ impl App {
             } else if auto && !self.edge_open {
                 Mode::Hidden
             } else if self.watch.notch && indicator.opacity == 0. && !indicator.moving {
-                if self.cfg.str("collapsedLook") == "Hidden" {
-                    Mode::Hidden
-                } else {
-                    Mode::Notch
-                }
+                Mode::Notch
             } else {
                 Mode::Rest
             };
@@ -1140,12 +1145,7 @@ impl App {
                 self.view.qr = None;
             }
             let playing = self.state.playing && matches!(mode, Mode::Player | Mode::Rest);
-            let lyrics = playing && self.cfg.on("showLyrics") && self.state.lyric().is_some();
-            let music = playing
-                && (mode == Mode::Player
-                    || self.cfg.on("animateEqualizer") && self.cfg.on("showEqualizer")
-                    || lyrics);
-            let scrolling = lyrics && self.view.scrolling;
+            let animate_music = playing && self.view.media_motion && self.gpu.is_some();
             if self.gpu.is_none() && now >= self.retry {
                 self.retry = now + D::from_secs(2);
                 let cfg = self.cfg.clone();
@@ -1155,12 +1155,21 @@ impl App {
             }
             let click_through = passive::requested(&self.cfg, mode);
             self.dirty |= self.passive.retry_due(now) && mode != Mode::Hidden;
-            if self.dirty || now >= next && (active || scrolling || music) {
-                let dt = if active {
-                    now.duration_since(last).as_secs_f32()
+            clock.set_rate(
+                now,
+                pacing::rate(self.cfg.str("frameRate"), self.stage.refresh_hz),
+            );
+            if (self.dirty || active || animate_music) && clock.due(now) {
+                self.dirty = false;
+                lyric_at = if playing
+                    && self.cfg.on("showLyrics")
+                    && (mode == Mode::Player || self.cfg.str("pillMusic") == "Normal")
+                {
+                    self.state.next_lyric()
                 } else {
-                    1. / 60.
+                    None
                 };
+                let dt = clock.begin(now, active);
                 let ([w, h, y, fade, reveal], moving) = self.motion.step(
                     &self.cfg,
                     mode,
@@ -1172,12 +1181,13 @@ impl App {
                 active = moving
                     || (indicator.moving
                         && matches!(mode, Mode::Rest | Mode::Player | Mode::Panel(..)));
-                last = now;
                 let rad = self.cfg.n("cornerRadius").min(h / 2.).min(w / 2.);
-                let visible = mode != Mode::Hidden && fade > 0.01;
+                let visible = fade > 0.01 && !self.watch.full;
                 let outline = (visible && self.notch_style())
                     .then(|| liquid::outline(self.rect, rad, self.stage.bottom));
                 if !visible {
+                    self.view.hits.clear();
+                    self.view.media_motion = false;
                     self.passive
                         .hide(self.cfg.on("passThrough") || self.cfg.n("shadowStrength") > 0.);
                     if let Err(e) = self.window.shape(Rect::default(), 0., 1.) {
@@ -1196,8 +1206,18 @@ impl App {
                     let phase = born.elapsed().as_secs_f32();
                     let shadow = passive::Shadow::new(&self.cfg, self.rect, fade);
                     let mut paint = |c: &mut gpu::Canvas| {
+                        // Keep the outgoing layer until the fade finishes. A
+                        // hidden island has no interactive controls.
+                        let layout = if mode == Mode::Hidden {
+                            Mode::Notch
+                        } else {
+                            mode
+                        };
                         self.view
-                            .draw(c, self.rect, rad, mode, fade, reveal, &data, mouse, phase);
+                            .draw(c, self.rect, rad, layout, fade, reveal, &data, mouse, phase);
+                        if mode == Mode::Hidden {
+                            self.view.hits.clear();
+                        }
                     };
                     // Окно DirectComposition теряет одновременно ввод и изображение.
                     // Освобождаем регион только после готового кадра во втором окне.
@@ -1245,26 +1265,27 @@ impl App {
                         }
                         ready
                     };
-                    active |=
-                        (self.view.swap.is_some() || self.view.selection.moving()) && rendered;
+                    active |= self.view.interacting() && rendered;
                     if let Some(test) = &mut hover_test {
                         test.frame(now.duration_since(born), mode, self.rect, rendered);
                     }
-                    count += 1
-                }
-                self.dirty = false;
-                next = now
-                    + D::from_millis(
-                        motion::interval(active, self.view.scrolling && lyrics, music) as u64,
-                    );
-                // Если Present не ждал развёртку, не даём циклу крутиться вхолостую.
-                if active || lyrics && self.view.scrolling {
-                    let floor = D::from_millis(6);
-                    std::thread::sleep(floor.saturating_sub(now.elapsed()));
+                    if self.cfg.on("showMetrics") && rendered {
+                        if let Some(rate) =
+                            stats.sample(now, active || (playing && self.view.media_motion))
+                        {
+                            self.view.stats = format!("{rate:.1} кадр/с");
+                            self.dirty |= matches!(mode, Mode::Player | Mode::Panel(..));
+                        }
+                    } else {
+                        stats = pacing::Metrics::default();
+                    }
                 }
             }
-            let deadline = if active || scrolling || music {
-                next
+            let deadline = if self.dirty
+                || active
+                || (playing && self.view.media_motion && self.gpu.is_some())
+            {
+                clock.deadline()
             } else {
                 let poll = if auto {
                     40
@@ -1273,22 +1294,23 @@ impl App {
                 } else {
                     330
                 };
-                tick.min(Instant::now() + D::from_millis(poll))
+                tick.min(check).min(Instant::now() + D::from_millis(poll))
             };
-            let deadline = indicator.wake.map_or(deadline, |at| deadline.min(at));
-            let deadline = if self.view.card.is_some() {
-                deadline.min(self.until)
-            } else {
-                deadline
-            };
-            let wait = deadline
-                .saturating_duration_since(Instant::now())
-                .as_micros()
-                .div_ceil(1000)
-                .min(330) as u32;
-            unsafe {
-                MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            }
+            // A stationary pointer or a held indicator must not have to wait
+            // for the next polling interval before the transition starts.
+            let hover_at = self.hover.map(|t| t + D::from_millis(delay as u64));
+            let deadline = [
+                indicator.wake,
+                lyric_at,
+                hover_at,
+                Some(self.peek),
+                self.view.card.as_ref().map(|_| self.until),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|&t| t > now)
+            .fold(deadline, Instant::min);
+            waiter.wait(deadline);
         }
         SERVICES.with(|slot| slot.replace(Weak::new()));
         Ok(())

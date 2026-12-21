@@ -43,7 +43,7 @@ pub const OPS: [&str; 10] = [
     "pass",
     "style",
 ];
-pub const MENU: [(&str, &str); 12] = [
+pub const MENU: [(&str, &str); 13] = [
     ("Настройки", "settings"),
     ("Открыть остров", "tab0"),
     ("Быстрые команды", "command"),
@@ -53,6 +53,7 @@ pub const MENU: [(&str, &str); 12] = [
     ("Буфер обмена", "tab1"),
     ("Заметки", "tab4"),
     ("Сквозной режим", "pass"),
+    ("Скрытие в приложениях…", "apps"),
     ("Сменить вид", "style"),
     ("Автозапуск", "startup"),
     ("Выйти", "quit"),
@@ -227,6 +228,30 @@ pub fn register(hwnd: HWND, cfg: &Value) -> (Vec<usize>, Vec<String>) {
 pub struct Monitor {
     pub bounds: RECT,
     pub dpi: u32,
+    pub refresh_hz: u32,
+}
+// Read the mode for the actual output, not the fastest adapter in the PC.
+// In particular, remote displays can run at a different rate.
+unsafe fn refresh_rate(monitor: HMONITOR) -> u32 {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool()
+        && EnumDisplaySettingsW(
+            PCWSTR(info.szDevice.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+        )
+        .as_bool()
+        && mode.dmDisplayFrequency > 1
+    {
+        mode.dmDisplayFrequency
+    } else {
+        60
+    }
 }
 pub fn monitors() -> Vec<Monitor> {
     unsafe {
@@ -234,7 +259,11 @@ pub fn monitors() -> Vec<Monitor> {
             let mut dpi = 96;
             let mut y = 96;
             let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dpi, &mut y);
-            (*(p.0 as *mut Vec<Monitor>)).push(Monitor { bounds: *r, dpi });
+            (*(p.0 as *mut Vec<Monitor>)).push(Monitor {
+                bounds: *r,
+                dpi,
+                refresh_hz: refresh_rate(m),
+            });
             true.into()
         }
         let mut out: Vec<Monitor> = vec![];
@@ -244,6 +273,7 @@ pub fn monitors() -> Vec<Monitor> {
     }
 }
 pub struct Stage {
+    pub refresh_hz: u32,
     pub left: i32,
     pub top: i32,
     pub width: u32,
@@ -286,6 +316,7 @@ impl Stage {
             .round()
             .clamp(0., sw - width as f32);
         Ok(Self {
+            refresh_hz: m.refresh_hz,
             left: screen.left + x as i32,
             top: if bottom {
                 screen.bottom - height as i32
@@ -430,9 +461,17 @@ pub struct Window {
 }
 impl Window {
     pub fn new() -> Result<Self> {
+        Self::create(WINDOW_CLASS, true)
+    }
+
+    #[cfg(test)]
+    pub fn motion_probe() -> Result<Self> {
+        Self::create(w!("DynamicIsland.MotionProbe"), false)
+    }
+
+    fn create(class: PCWSTR, register_icon: bool) -> Result<Self> {
         unsafe {
             let inst = GetModuleHandleW(None)?;
-            let class = WINDOW_CLASS;
             let icon = LoadIconW(Some(inst.into()), PCWSTR(1 as *const u16))
                 .or_else(|_| LoadIconW(None, IDI_APPLICATION))?;
             let wc = WNDCLASSW {
@@ -482,7 +521,9 @@ impl Window {
                 taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
             };
             win.shape(Rect::default(), 0., 1.)?;
-            win.add_icon();
+            if register_icon {
+                win.add_icon();
+            }
             Ok(win)
         }
     }
@@ -640,6 +681,46 @@ struct Scan {
     zone: RECT,
     found: Option<(HWND, RECT, String)>,
 }
+
+/// WS_VISIBLE is also set for windows that the desktop compositor keeps
+/// hidden. The list and the overlap detector must agree about these windows.
+pub(crate) unsafe fn app_window_pid(h: HWND) -> Option<u32> {
+    let mut cloak = 0u32;
+    let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&mut cloak as *mut u32).cast(), 4);
+    if cloak != 0 {
+        return None;
+    }
+    let mut class = [0; 128];
+    let len = GetClassNameW(h, &mut class).max(0) as usize;
+    let owner = match String::from_utf16_lossy(&class[..len]).as_str() {
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => return None,
+        // A shared host owns the frame on Windows 10. Identify the app
+        // itself so selecting one Store app doesn't hide the island in all.
+        "ApplicationFrameWindow" => FindWindowExW(
+            Some(h),
+            None,
+            w!("Windows.UI.Core.CoreWindow"),
+            PCWSTR::null(),
+        )
+        .unwrap_or(h),
+        _ => h,
+    };
+    let mut pid = 0;
+    GetWindowThreadProcessId(owner, Some(&mut pid));
+    (pid != 0).then_some(pid)
+}
+
+pub(crate) fn shell_process(name: &str) -> bool {
+    matches!(
+        name,
+        "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "textinputhost.exe"
+    )
+}
+
 unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
     let s = &mut *(data.0 as *mut Scan);
     let mut r = RECT::default();
@@ -656,20 +737,9 @@ unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
     {
         return true.into();
     }
-    let mut cloak = 0u32;
-    let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&mut cloak as *mut u32).cast(), 4);
-    let mut class = [0; 128];
-    let len = GetClassNameW(h, &mut class).max(0) as usize;
-    if cloak != 0
-        || matches!(
-            String::from_utf16_lossy(&class[..len]).as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-        )
-    {
+    let Some(id) = app_window_pid(h) else {
         return true.into();
-    }
-    let mut id = 0;
-    GetWindowThreadProcessId(h, Some(&mut id));
+    };
     let mut name = String::new();
     if let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) {
         let mut buf = [0; 1024];
@@ -685,19 +755,80 @@ unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
         }
         let _ = CloseHandle(p);
     }
-    if matches!(
-        name.as_str(),
-        "shellexperiencehost.exe"
-            | "startmenuexperiencehost.exe"
-            | "searchhost.exe"
-            | "searchapp.exe"
-    ) {
+    if shell_process(&name) {
         return true.into();
     }
     s.found = Some((h, r, name));
     false.into()
 }
+/// Older settings may contain paths, quotes, mixed case or just a process stem.
+pub(crate) fn app_key(input: &str) -> String {
+    let mut file = input
+        .trim()
+        .trim_matches('"')
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    if file.ends_with(".exe") {
+        file.truncate(file.len() - 4);
+    }
+    file
+}
+
+fn collapse_for(c: &Value, process: &str) -> bool {
+    match c.str("collapseMode") {
+        "AllWindows" => true,
+        "Never" => false,
+        _ => {
+            let key = app_key(process);
+            !key.is_empty()
+                && c["collapseApps"].as_array().is_some_and(|apps| {
+                    apps.iter()
+                        .filter_map(Value::as_str)
+                        .any(|app| app_key(app) == key)
+                })
+        }
+    }
+}
+
+#[test]
+fn chosen_apps_match_complete_executable_names_and_legacy_paths() {
+    let mut cfg = crate::config::defaults();
+    cfg["collapseApps"] = serde_json::json!([
+        " FireFox.EXE ",
+        r#""C:\Apps\Ёжик.EXE""#,
+        "C:/Apps/CODE.insiders.exe",
+        "browser",
+        ".exe"
+    ]);
+    for app in [
+        "firefox.exe",
+        "ЁЖИК.exe",
+        "Code.Insiders.EXE",
+        "Browser.exe",
+    ] {
+        assert!(collapse_for(&cfg, app));
+    }
+    for app in ["FirefoxBeta.exe", "Code.exe", "browser.exe.old", ""] {
+        assert!(!collapse_for(&cfg, app));
+    }
+    cfg["collapseMode"] = serde_json::json!("Never");
+    assert!(!collapse_for(&cfg, "firefox.exe"));
+    cfg["collapseMode"] = serde_json::json!("AllWindows");
+    assert!(collapse_for(&cfg, "other.exe"));
+}
+
 impl Watch {
+    pub fn hides_island(&self, cfg: &Value) -> bool {
+        self.full || self.notch && cfg.str("collapsedLook") == "Hidden"
+    }
+
+    pub fn needs_initial_scan(&self) -> bool {
+        self.scanned.is_none()
+    }
+
     pub fn poll(&mut self, own: HWND, s: &Stage, c: &Value) {
         unsafe {
             let fg = GetForegroundWindow();
@@ -716,7 +847,12 @@ impl Watch {
                 return;
             }
             self.scanned = Some(std::time::Instant::now());
-            let Rect(x, y, w, h) = s.rect(c.n("restWidth"), c.n("restHeight"), c.n("topOffset"));
+            let offset = if c.str("islandStyle") == "Liquid" {
+                0.
+            } else {
+                c.n("topOffset")
+            };
+            let Rect(x, y, w, h) = s.rect(c.n("restWidth"), c.n("restHeight"), offset);
             let zone = RECT {
                 left: s.left + (x * s.scale) as i32,
                 top: s.top + (y * s.scale) as i32,
@@ -748,17 +884,7 @@ impl Watch {
                                 SHQueryUserNotificationState(),
                                 Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
                             ));
-                self.notch = match c.str("collapseMode") {
-                    "AllWindows" => true,
-                    "Never" => false,
-                    _ => c["collapseApps"].as_array().is_some_and(|apps| {
-                        apps.iter().filter_map(Value::as_str).any(|app| {
-                            app.trim()
-                                .trim_end_matches(".exe")
-                                .eq_ignore_ascii_case(name.trim_end_matches(".exe"))
-                        })
-                    }),
-                }
+                self.notch = collapse_for(c, &name);
             }
         }
     }

@@ -136,6 +136,40 @@ impl State {
         let end = self.lines.get(n + 1).map(|p| p.0).unwrap_or(*at + 5.);
         Some((text, t - *at, (end - *at).clamp(0.8, 20.)))
     }
+
+    /// Also schedule blank lines. They clear the previous caption even if
+    /// the song has no running equalizer or moving progress bar.
+    pub fn next_lyric(&self) -> Option<Instant> {
+        if !self.playing {
+            return None;
+        }
+        let stamp = self.stamp?;
+        let t = self.position() + 0.25;
+        let i = self.lines.partition_point(|(at, _)| *at <= t);
+        let next = self.lines.get(i)?.0 - 0.25;
+        if self.duration > 0. && next > self.duration {
+            return None;
+        }
+        stamp.checked_add(Duration::try_from_secs_f32(next - self.base).ok()?)
+    }
+}
+
+#[test]
+fn lyric_deadline_clears_text_without_continuous_redraws() {
+    let start = Instant::now();
+    let mut media = State {
+        playing: true,
+        base: 10.,
+        stamp: Some(start),
+        lines: Arc::new(vec![(9., "Слова".into()), (16.25, String::new())]),
+        ..Default::default()
+    };
+    assert_eq!(media.next_lyric(), Some(start + Duration::from_secs(6)));
+    media.playing = false;
+    assert!(media.next_lyric().is_none());
+    media.playing = true;
+    media.base = 17.;
+    assert!(media.lyric().is_none() && media.next_lyric().is_none());
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

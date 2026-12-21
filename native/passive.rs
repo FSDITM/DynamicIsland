@@ -68,6 +68,7 @@ impl Shadow {
         c.alpha = 1.;
         let shift = if self.bottom { -1. } else { 1. };
         let profile = [14., 12., 10., 8., 7., 6., 5., 4., 3., 2., 1., 0.65];
+        let mut points = Vec::with_capacity(if self.liquid { 52 } else { 0 });
         for (i, opacity) in profile.into_iter().enumerate() {
             let spread = 0.45 + i as f32 * 0.74;
             let color = ((opacity * self.strength).round() as u32) << 24;
@@ -82,7 +83,7 @@ impl Shadow {
                 h + spread * 2.,
             );
             if self.liquid {
-                let points = crate::liquid::outline(r, self.radius + spread, self.bottom);
+                crate::liquid::trace(&mut points, r, self.radius + spread, self.bottom);
                 c.poly(&points, color);
             } else {
                 c.round(r, self.radius + spread, color, 0.);
@@ -464,6 +465,7 @@ mod tests {
     use super::*;
     fn stage() -> Stage {
         Stage {
+            refresh_hz: 120,
             left: -1200,
             top: -900,
             width: 750,

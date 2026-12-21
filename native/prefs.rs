@@ -4,6 +4,8 @@ use crate::{
     platform::*,
 };
 use serde_json::{json, Value};
+mod app_sources;
+mod apps;
 use windows::{
     core::*,
     Win32::{
@@ -15,7 +17,7 @@ use windows::{
 };
 const GROUPS:&[(&str,&str)]=&[
 ("Внешний вид","islandStyle Форма острова|theme Тема|pillMusic Во время музыки|restWidth Ширина в покое|restHeight Высота в покое|cornerRadius Скругление углов|opacity Непрозрачность|shadowStrength Сила тени|expandedWidth Ширина плеера|expandedHeight Высота плеера|notchWidth Ширина полоски|notchHeight Толщина полоски|notchOutline Яркость контура чёлки|accentFromArt Акцент из обложки|accentColor Цвет интерфейса|backgroundColor Цвет фона|equalizerColor Цвет эквалайзера|iconColor Цвет значков|tabStyle Значки вкладок|tabEmoji Эмодзи вкладок|fontFamily Шрифт"),
-("Поведение","passThrough Сквозной режим|autoHide Автоскрытие у края|hoverDelayMs Задержка раскрытия|hoverOverWindowDelayMs Задержка над окном|motionStyle Анимация острова|animationSpeed Скорость анимаций|animateEqualizer Анимация эквалайзера|collapseMode Когда сворачиваться|collapsedLook Свёрнутый вид|hideInFullscreen Скрывать в полноэкранном режиме|collapseApps Список приложений|peekOnTrackChange Показывать новый трек|peekSeconds Длительность показа|runOnStartup Запускать при входе в систему"),
+("Поведение","collapseMode Когда сворачиваться|collapseApps Приложения|collapsedLook Свёрнутый вид|hideInFullscreen Скрывать в полноэкранном режиме|passThrough Сквозной режим|autoHide Автоскрытие у края|hoverDelayMs Задержка раскрытия|hoverOverWindowDelayMs Задержка над окном|motionStyle Анимация острова|animationSpeed Скорость анимаций|frameRate Частота анимации|animateEqualizer Анимация эквалайзера|peekOnTrackChange Показывать новый трек|peekSeconds Длительность показа|runOnStartup Запускать при входе в систему"),
 ("Расположение","monitorIndex Экран|anchor Край экрана|horizontalOffset Смещение по горизонтали|topOffset Отступ от края экрана|islandScale Масштаб острова|panelWidth Ширина панели|panelHeight Высота панели"),
 ("Содержимое","showClock Часы|use24HourClock 24-часовой формат|showDate Дата|showBattery Заряд батареи|showEqualizer Эквалайзер|showLyrics Слова песни|showLoad Нагрузка на компьютер|showMetrics Частота кадров"),
 ("Панель и события","clipboardHistory История буфера обмена|clipboardLimit Лимит записей|eventMicCam Микрофон и камера|eventDownloads Загрузки файлов|eventVpn VPN|eventSteam Загрузки Steam|eventRecording Запись экрана OBS|wheelVolume Громкость колесом|volumeKeys Кнопки громкости на острове|volumeDevice Устройство вывода|micDevice Микрофон|searchUrl Поиск в интернете"),
@@ -39,6 +41,7 @@ fn choices(k: &str) -> &'static [(&'static str, &'static str)] {
             ("None", "Без анимации"),
         ],
         "theme" => &[("Dark", "Тёмная"), ("Light", "Светлая"), ("System", "Авто")],
+        "frameRate" => &[("Auto", "Авто"), ("60", "60 FPS"), ("120", "120 FPS")],
         "tabStyle" => &[("Icons", "Значки"), ("Emoji", "Эмодзи")],
         "islandStyle" => &[("Classic", "Капсула"), ("Liquid", "Чёлка")],
         "pillMusic" => &[("Normal", "Часы"), ("Wide", "Трек"), ("Mini", "Плеер")],
@@ -155,7 +158,7 @@ fn segment_at(b: Rect, x: f32, n: usize) -> usize {
     (((x - b.0 - 3.) / (b.2 - 6.).max(1.) * n as f32).floor() as usize).min(n - 1)
 }
 fn direct(k: &str) -> bool {
-    choices(k).len() == 2 || matches!(k, "theme" | "pillMusic")
+    choices(k).len() == 2 || matches!(k, "theme" | "pillMusic" | "collapseMode" | "frameRate")
 }
 fn segmented(c: &mut Canvas, r: Rect, items: &[(&str, &str)], selected: usize, theme: Theme) {
     c.round(r, 10., theme.control, 0.);
@@ -760,9 +763,19 @@ fn draw_row(
         b.0 - r.0 - 28.
     };
     let detail = match (context, k) {
-        (None, "islandOnlyApps" | "collapseApps" | "notificationBlocklist") => {
-            Some("Названия через запятую")
-        }
+        (None, "islandOnlyApps" | "notificationBlocklist") => Some("Названия через запятую"),
+        (None, "collapseMode") => Some("Когда окно перекрывает остров"),
+        (None, "frameRate") => Some("В режиме «Авто» — по частоте экрана"),
+        (None, "collapseApps") => Some(if cfg.str("collapseMode") == "ListedApps" {
+            "Для режима «По списку»"
+        } else {
+            "При выборе включится «По списку»"
+        }),
+        (None, "collapsedLook") => Some(if cfg.str("collapsedLook") == "Hidden" {
+            "Остров полностью исчезает"
+        } else {
+            "Остаётся полоска у края экрана"
+        }),
         (None, "backgroundColor") if theme.light => Some("Для тёмной темы"),
         (None, "accentColor") if cfg.on("accentFromArt") => Some("Акцент берётся из обложки"),
         (Some(i), _) => Some(GROUPS[i].0),
@@ -799,7 +812,9 @@ fn draw_row(
             theme.secondary,
         );
     }
-    if v.is_boolean() {
+    if k == "collapseApps" {
+        apps::choose_button(c, cfg, b, theme);
+    } else if v.is_boolean() {
         let on = cfg.on(k);
         c.round(
             Rect(right - 38., mid - 11., 38., 22.),
@@ -1045,9 +1060,17 @@ fn paint(
                 .iter()
                 .find(|&&(id, _)| id == cfg.str(key))
                 .map_or("", |(_, title)| *title);
-            let terms = format!("{key} {label} {} {} {translated}", GROUPS[*i].0, cfg[*key])
-                .to_lowercase()
-                .replace('ё', "е");
+            let extra = if *key == "collapseApps" {
+                "список выбрать приложения свернуть скрыть полоска exe"
+            } else {
+                ""
+            };
+            let terms = format!(
+                "{key} {label} {} {} {translated} {extra}",
+                GROUPS[*i].0, cfg[*key]
+            )
+            .to_lowercase()
+            .replace('ё', "е");
             query
                 .split_whitespace()
                 .all(|word| terms.contains(&word.replace('ё', "е")))
@@ -1114,7 +1137,7 @@ fn paint(
                         | "accentFromArt"
                         | "tabStyle"
                         | "motionStyle"
-                        | "collapseMode"
+                        | "passThrough"
                         | "peekOnTrackChange"
                         | "panelWidth"
                         | "showEqualizer"
@@ -1194,6 +1217,7 @@ pub struct Prefs {
     font: HFONT,
     editing: &'static str,
     picker: Option<Picker>,
+    apps: Option<apps::Panel>,
     query: String,
     dirty: bool,
     theme: Theme,
@@ -1435,6 +1459,7 @@ impl Prefs {
                 hover: (-1., -1.),
                 editing: "",
                 picker: None,
+                apps: None,
                 query: String::new(),
                 dirty: true,
                 theme,
@@ -1495,6 +1520,9 @@ impl Prefs {
     pub fn redraw(&mut self) {
         self.dirty = true;
     }
+    pub fn owns(&self, h: HWND) -> bool {
+        [self.h, self.edit, self.search].contains(&h)
+    }
     pub fn activate(&mut self) {
         unsafe {
             if IsIconic(self.h).as_bool() {
@@ -1506,6 +1534,23 @@ impl Prefs {
     }
     pub fn visible(&self) -> bool {
         unsafe { IsWindowVisible(self.h).as_bool() }
+    }
+    pub fn app_picker(&mut self, cfg: &Value) {
+        // Opening it again via the tray must keep an existing draft.
+        if self.apps.is_some() {
+            return;
+        }
+        self.cancel();
+        self.selected = None;
+        self.group = GROUPS
+            .iter()
+            .position(|(_, fields)| fields.starts_with("collapseMode "))
+            .unwrap_or(1);
+        self.layout.scroll = 0;
+        unsafe {
+            let _ = SetWindowTextW(self.search, w!(""));
+            self.open_apps(cfg);
+        }
     }
     pub fn city(&mut self) {
         self.cancel();
@@ -1645,6 +1690,11 @@ impl Prefs {
     }
 
     fn cancel(&mut self) {
+        if self.apps.take().is_some() && unsafe { GetCapture() == self.h } {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         self.slider_focus = None;
         self.editing = "";
         self.dirty = true;
@@ -1689,6 +1739,9 @@ impl Prefs {
             if let Some(p) = self.picker.as_mut() {
                 self.dirty |= p.sync(read(self.edit));
             }
+            if let Some(panel) = &mut self.apps {
+                self.dirty |= panel.sync(self.edit);
+            }
             // Windows can send WM_SIZE and WM_DPICHANGED straight to the
             // window procedure without ever queueing them for handle().
             let mut r = RECT::default();
@@ -1721,9 +1774,12 @@ impl Prefs {
             }
             rt.SetDpi(96. * self.scale, 96. * self.scale);
             rt.BeginDraw();
-            let native_search = !self.query.is_empty() || GetFocus() == self.search;
+            let native_search =
+                self.apps.is_none() && (!self.query.is_empty() || GetFocus() == self.search);
             if !native_search {
                 let _ = ShowWindow(self.search, SW_HIDE);
+            } else if !IsWindowVisible(self.search).as_bool() {
+                let _ = ShowWindow(self.search, SW_SHOWNA);
             }
             // While dragging, only the live example and its controls change.
             // Rebuilding DirectComposition and syncing the file on every mouse
@@ -1756,6 +1812,15 @@ impl Prefs {
                 native_search,
                 theme,
             );
+            if let Some(panel) = &mut self.apps {
+                let field = panel.draw(&mut self.canvas, w, h, theme, GetFocus() == self.edit);
+                if let Some(b) = field {
+                    self.show_editor(b, false);
+                } else {
+                    let _ = ShowWindow(self.edit, SW_HIDE);
+                }
+                return rt.EndDraw(None, None);
+            }
             if let Some(selected) = self.selected {
                 if let Some((r, _)) = self.layout.selected_row(selected) {
                     if self.picker.is_none()
@@ -1806,12 +1871,15 @@ impl Prefs {
         inputs: &[String],
     ) -> bool {
         unsafe {
-            if ![self.h, self.edit, self.search].contains(&msg.hwnd) {
+            if !self.owns(msg.hwnd) {
                 return false;
             }
             let m = msg.message;
             if msg.hwnd == self.h && matches!(m, WM_SIZE | WM_PAINT | WM_DPICHANGED) {
                 self.dirty = true
+            }
+            if self.apps.is_some() {
+                return self.apps_input(msg, cfg);
             }
             if self.picker.is_some() {
                 if self.picker_input(msg, cfg) {
@@ -2078,7 +2146,9 @@ impl Prefs {
             self.dirty = true;
             let b = controls(r);
             let choices = choices(k);
-            if color_field(k) {
+            if k == "collapseApps" {
+                self.open_apps(cfg);
+            } else if color_field(k) {
                 if matches!(k, "iconColor" | "accentColor") {
                     self.sample = 2;
                 } else if k == "equalizerColor" {
@@ -2308,13 +2378,20 @@ fn settings_offscreen() {
                     )
                     .unwrap();
                 let mut c = Canvas::new(rt, "").unwrap();
-                for page in 0..GROUPS.len() + 2 {
+                for page in 0..GROUPS.len() + 5 {
                     if dpi == 120. && sample != 0 && page != 0 {
                         continue;
                     }
                     let picker = page == GROUPS.len();
                     let search = page == GROUPS.len() + 1;
-                    let group = if picker || search { 0 } else { page };
+                    let apps_view = page.checked_sub(GROUPS.len() + 2);
+                    let group = if picker || search {
+                        0
+                    } else if apps_view.is_some() {
+                        1
+                    } else {
+                        page
+                    };
                     c.rt.BeginDraw();
                     let layout = paint(
                         &mut c,
@@ -2340,6 +2417,10 @@ fn settings_offscreen() {
                             false,
                         );
                     }
+                    if let Some(case) = apps_view {
+                        let mut sheet = apps::sample(&cfg, case);
+                        sheet.draw(&mut c, width, height, Theme::from_config(&cfg, true), false);
+                    }
                     c.rt.EndDraw(None, None).unwrap();
                     assert_eq!(layout.sample_bar.is_some(), group == 0 && !search);
                     if search {
@@ -2356,7 +2437,9 @@ fn settings_offscreen() {
                             p.swap(0, 2);
                         }
                         image::save_buffer(
-                            if picker {
+                            if let Some(case) = apps_view {
+                                format!("target/prefs-{name}-apps-{case}.png")
+                            } else if picker {
                                 format!("target/prefs-{name}-color.png")
                             } else if search {
                                 format!("target/prefs-{name}-search.png")

@@ -143,17 +143,6 @@ impl Motion {
         (self.current, self.current != goal)
     }
 }
-pub fn interval(active: bool, moving_lyrics: bool, music: bool) -> u32 {
-    if active || moving_lyrics {
-        // Без таймера: темп задаёт Present(1), то есть частота монитора.
-        0
-    } else if music {
-        // Два тика системного таймера (15,6 мс): эквалайзер ровно ~32 кадра.
-        31
-    } else {
-        330
-    }
-}
 #[test]
 fn player_size_matches_the_full_settings_range() {
     let mut cfg = crate::config::defaults();

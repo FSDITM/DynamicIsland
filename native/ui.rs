@@ -1,5 +1,7 @@
 mod home;
+mod interaction;
 pub(crate) use home::scenery;
+use interaction::{blend, Feedback};
 mod navigation;
 mod notices;
 mod tint;
@@ -21,6 +23,7 @@ pub struct View {
     pub tab: usize,
     pub cover_tint: tint::CoverTint,
     pub selection: navigation::Selection,
+    pub(crate) feedback: Feedback,
     pub scroll: usize,
     pub folder: String,
     pub hits: Vec<(R, String)>,
@@ -36,8 +39,8 @@ pub struct View {
     pub stats: String,
     /// Позиция перемотки, пока мышь зажата.
     pub scrub: Option<f32>,
-    /// Строка песни не помещается и едет: только тогда нужны кадры в такт экрану.
-    pub scrolling: bool,
+    /// Only request continuous frames for animations that are actually visible.
+    pub media_motion: bool,
     pub last_expanded: Option<Mode>,
     pub last_compact: Option<Mode>,
     pub indicator_opacity: f32,
@@ -69,7 +72,9 @@ struct Paint<'a> {
     light: bool,
     mouse: (f32, f32),
     hits: &'a mut Vec<(R, String)>,
-    scrolling: &'a mut bool,
+    media_motion: &'a mut bool,
+    feedback: &'a mut Feedback,
+    interactive: bool,
 }
 
 const RED: u32 = 0xffff6961;
@@ -230,6 +235,13 @@ impl Paint<'_> {
     fn over(&self, r: R) -> bool {
         self.rect(r).contains(self.mouse.0, self.mouse.1)
     }
+    fn response(&mut self, id: &str, over: bool) -> f32 {
+        if self.interactive {
+            self.feedback.level(id, over)
+        } else {
+            0.
+        }
+    }
     /// Строка по базовой линии, как в прежней версии.
     fn text(&mut self, s: &str, x: f32, base: f32, size: f32, bold: bool, align: u8, color: u32) {
         let w = self.c.measure(s, size, bold) + 3.;
@@ -304,17 +316,9 @@ impl Paint<'_> {
         self.hits.push((rect, id.into()))
     }
     fn button(&mut self, r: R, label: &str, id: &str, glyph: &str, primary: bool, danger: bool) {
-        let hover = self.over(r);
+        let level = self.response(id, self.over(r));
         let fg = if primary {
-            self.fill(
-                r,
-                9.,
-                if hover {
-                    alpha(self.accent, 225)
-                } else {
-                    self.accent
-                },
-            );
+            self.fill(r, 9., blend(self.accent, alpha(self.accent, 225), level));
             let [_, red, green, blue] = self.accent.to_be_bytes();
             if 0.299 * red as f32 + 0.587 * green as f32 + 0.114 * blue as f32 > 140. {
                 0xff0e0d0b
@@ -325,11 +329,10 @@ impl Paint<'_> {
             self.fill(
                 r,
                 8.,
-                match (danger, hover) {
-                    (true, true) => 0x33ff453a,
-                    (true, false) => 0x16ff453a,
-                    (_, true) => self.hover,
-                    _ => self.surface,
+                if danger {
+                    blend(0x16ff453a, 0x33ff453a, level)
+                } else {
+                    blend(self.surface, self.hover, level)
                 },
             );
             if danger {
@@ -351,22 +354,21 @@ impl Paint<'_> {
         self.hit(r, id)
     }
     fn icon(&mut self, r: R, g: &str, id: &str, active: bool, tint: u32) {
-        let hover = self.over(r);
+        let level = self.response(id, self.over(r));
+        let emphasis = if active { 1. } else { level };
         let color = if tint != 0 {
-            alpha(tint, if active || hover { 255 } else { 150 })
-        } else if active || hover {
-            self.fg
+            alpha(tint, (150. + emphasis * 105.).round() as u32)
         } else {
-            self.muted
+            blend(self.muted, self.fg, emphasis)
         };
-        if active || hover {
+        if active || level > 0. {
             self.fill(
                 r,
                 9.,
                 if active {
                     alpha(self.accent, 36)
                 } else {
-                    self.surface
+                    blend(alpha(self.surface, 0), self.surface, level)
                 },
             );
         }
@@ -481,7 +483,7 @@ impl Paint<'_> {
         let full = self.c.measure(text, size, false);
         let area = self.rect(R(x, base - size * 1.3, width, size * 1.8));
         self.c.clip(area);
-        *self.scrolling |= full > width;
+        *self.media_motion |= full > width && t < 1.;
         let shift = (full - width).max(0.) * ease;
         self.text(text, x - shift, base, size, false, LEFT, self.accent);
         self.c.unclip()
@@ -503,6 +505,10 @@ impl View {
         Some(card)
     }
 
+    pub fn interacting(&self) -> bool {
+        self.feedback.moving() || self.selection.moving() || self.swap.is_some()
+    }
+
     pub fn draw(
         &mut self,
         c: &mut Canvas,
@@ -516,11 +522,12 @@ impl View {
         phase: f32,
     ) {
         self.hits.clear();
-        self.scrolling = false;
+        self.media_motion = false;
         if r.2 <= 2. || r.3 <= 1. || fade <= 0.01 {
             return;
         }
         let cfg = d.cfg;
+        self.feedback.begin(phase, cfg);
         let m = d.media;
         let light = light_theme(cfg, m.dark);
         let (fg, bg, muted, surface, hover, line) = if light {
@@ -657,7 +664,17 @@ impl View {
             c.alpha = opacity * weight;
             let tabs = smooth((reveal - 0.48) / 0.26);
             self.content(
-                c, bounds, layout, d, pointer, phase, palette, tabs, outgoing, weight,
+                c,
+                bounds,
+                layout,
+                d,
+                pointer,
+                phase,
+                palette,
+                tabs,
+                outgoing,
+                weight,
+                interactive,
             );
             if scale < 1. {
                 unsafe { c.rt.SetTransform(&windows_numerics::Matrix3x2::identity()) };
@@ -675,6 +692,7 @@ impl View {
             }
         }
         c.alpha = opacity;
+        self.feedback.finish();
     }
 
     fn content(
@@ -689,6 +707,7 @@ impl View {
         tabs: f32,
         outgoing: bool,
         weight: f32,
+        interactive: bool,
     ) {
         let cfg = d.cfg;
         let m = d.media;
@@ -705,7 +724,9 @@ impl View {
             light,
             mouse,
             hits: &mut self.hits,
-            scrolling: &mut self.scrolling,
+            media_motion: &mut self.media_motion,
+            feedback: &mut self.feedback,
+            interactive,
         };
         let now = Local::now();
         let clock = if cfg.on("showClock") {
@@ -806,6 +827,7 @@ impl View {
                     let color = cfg.color("equalizerColor");
                     let color = if color == 0 { accent } else { color };
                     let at = if cfg.on("animateEqualizer") {
+                        *p.media_motion = true;
                         phase
                     } else {
                         0.4
@@ -925,6 +947,7 @@ impl View {
                 let color = cfg.color("equalizerColor");
                 let color = if color == 0 { accent } else { color };
                 let at = if cfg.on("animateEqualizer") {
+                    *p.media_motion = true;
                     phase
                 } else {
                     0.4

@@ -2,22 +2,37 @@
 use crate::gpu::Rect;
 
 pub fn outline(r: Rect, radius: f32, bottom_edge: bool) -> Vec<(f32, f32)> {
+    let mut shape = Vec::with_capacity(52);
+    trace(&mut shape, r, radius, bottom_edge);
+    shape
+}
+
+pub fn trace(shape: &mut Vec<(f32, f32)>, r: Rect, radius: f32, bottom_edge: bool) {
+    // The four arcs are identical at every size. Precompute unit vectors once
+    // and reuse them for both the island and its twelve shadow contours.
+    static ARCS: std::sync::OnceLock<[[(f32, f32); 13]; 4]> = std::sync::OnceLock::new();
+    let arcs = ARCS.get_or_init(|| {
+        [(270_f32, -90.), (0., 90.), (90., 90.), (0., -90.)].map(|(start, sweep)| {
+            std::array::from_fn(|k| (start + sweep * k as f32 / 12.).to_radians().sin_cos())
+        })
+    });
     // Скругление постепенно приближается к заданному радиусу без резкого излома.
     let limit = radius.min(r.2 * 0.5).max(0.);
     let radius = limit * (0.48 * r.3 / limit.max(0.01)).tanh();
     let shoulder = (r.3 * 0.26).min(11.);
     let (left, top, right, bottom) = (r.0, r.1, r.0 + r.2, r.1 + r.3);
-    let mut shape = Vec::with_capacity(52);
+    shape.clear();
     // Вогнутые плечи сверху, выпуклые углы снизу. Между дугами прямая.
-    for (cx, cy, r, start, sweep) in [
-        (right + shoulder, top + shoulder, shoulder, 270., -90.),
-        (right - radius, bottom - radius, radius, 0., 90.),
-        (left + radius, bottom - radius, radius, 90., 90.),
-        (left - shoulder, top + shoulder, shoulder, 0., -90.),
-    ] {
-        for k in 0..=12 {
-            let angle = (start + sweep * k as f32 / 12.).to_radians();
-            let (sin, cos) = angle.sin_cos();
+    for ((cx, cy, r), arc) in [
+        (right + shoulder, top + shoulder, shoulder),
+        (right - radius, bottom - radius, radius),
+        (left + radius, bottom - radius, radius),
+        (left - shoulder, top + shoulder, shoulder),
+    ]
+    .into_iter()
+    .zip(arcs)
+    {
+        for &(sin, cos) in arc {
             let y = cy + r * sin;
             shape.push((
                 cx + r * cos,
@@ -25,7 +40,6 @@ pub fn outline(r: Rect, radius: f32, bottom_edge: bool) -> Vec<(f32, f32)> {
             ));
         }
     }
-    shape
 }
 
 #[test]

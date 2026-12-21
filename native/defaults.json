@@ -31,6 +31,7 @@
   "peekOnTrackChange": true,
   "peekSeconds": 3.5,
   "animationSpeed": 1,
+  "frameRate": "120",
   "animateEqualizer": true,
   "monitorIndex": 0,
   "horizontalOffset": 0,
