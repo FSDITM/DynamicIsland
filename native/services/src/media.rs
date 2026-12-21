@@ -5,11 +5,16 @@ use windows::{
     Media::Control::{
         GlobalSystemMediaTransportControlsSession as Session,
         GlobalSystemMediaTransportControlsSessionManager as Manager,
+        GlobalSystemMediaTransportControlsSessionMediaProperties as Properties,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
     },
     Storage::Streams::{DataReader, IRandomAccessStreamReference},
     System::Power::{BatteryStatus, PowerManager},
 };
+
+mod playback;
+pub use playback::track_change_frames;
+use playback::{Playback, Track};
 
 #[derive(Clone)]
 struct Facts {
@@ -92,7 +97,8 @@ pub fn mediatest() -> bool {
         (60., 160., 75., 0., true, 15.),
         (0., 100., 10., -5., true, 10.),
     ];
-    choose(&[], "", "").is_none()
+    playback::switch_test()
+        && choose(&[], "", "").is_none()
         && cases.iter().all(|(f, c, l, n)| choose(f, c, l) == Some(*n))
         && positions
             .into_iter()
@@ -166,7 +172,8 @@ impl Subscription {
         let tokens = [
             s.PlaybackInfoChanged(&handler!(tx, Cmd::Data)).ok(),
             s.TimelinePropertiesChanged(&handler!(tx, Cmd::Data)).ok(),
-            s.MediaPropertiesChanged(&handler!(tx, Cmd::Data)).ok(),
+            s.MediaPropertiesChanged(&handler!(tx, Cmd::Action("metadata", 0.)))
+                .ok(),
         ];
         Self { session: s, tokens }
     }
@@ -210,65 +217,55 @@ pub(super) fn run(h: Hub, rx: Rx, tx: Tx, lyrics: Tx) {
     if let Ok(m) = manager {
         let cur = m.CurrentSessionChanged(&handler!(tx, Cmd::Refresh));
         let sessions = m.SessionsChanged(&handler!(tx, Cmd::Refresh));
-        let mut player = Player::default();
+        let mut player = Player::new(tx.clone(), lyrics);
         let mut cmd = Cmd::Refresh;
-        let mut retries = 0;
         'events: while !h.stopped() {
-            // Накопившиеся события сводим к одному refresh, команды выполняем все.
-            let batch: Vec<Cmd> = std::iter::once(cmd)
-                .chain(rx.try_iter().take(256))
-                .collect();
-            if batch.iter().any(|c| matches!(c, Cmd::Stop)) {
-                break;
-            }
-            if batch.iter().any(|c| matches!(c, Cmd::Refresh)) {
-                if let Ok(list) = m.GetSessions() {
-                    player.subscribed = list
-                        .into_iter()
-                        .map(|s| Subscription::new(s, &tx))
-                        .collect()
-                }
-            }
-            for cmd in batch {
-                match cmd {
+            let mut refresh = false;
+            let mut data = false;
+            let mut metadata = false;
+            let mut replies = Vec::new();
+            for c in std::iter::once(cmd).chain(rx.try_iter().take(256)) {
+                match c {
                     Cmd::Stop => break 'events,
+                    Cmd::Refresh => refresh = true,
+                    Cmd::Data => data = true,
+                    Cmd::Media(reply) => replies.push(*reply),
                     Cmd::Action("power", _) => power(&h),
+                    Cmd::Action("metadata", _) => metadata = true,
                     Cmd::Action(name, v) => {
-                        if let Some(s) = &player.selected {
-                            let (start, dur) = {
-                                let st = h.state.lock().unwrap();
-                                (st.start, st.duration)
-                            };
-                            // Starting a transport command is enough. Waiting for
-                            // the WinRT operation here stalls this worker while a
-                            // player changes tracks, so the subsequent media event
-                            // cannot refresh the island promptly.
-                            let _ = match name {
-                                "next" => s.TrySkipNextAsync().map(|_| ()),
-                                "prev" => s.TrySkipPreviousAsync().map(|_| ()),
-                                "seek" => s
-                                    .TryChangePlaybackPositionAsync(start.saturating_add(
-                                        (v.clamp(0., 1.) as f64 * dur as f64 * 1e7) as i64,
-                                    ))
-                                    .map(|_| ()),
-                                _ => s.TryTogglePlayPauseAsync().map(|_| ()),
-                            };
-                        }
+                        player.command(&h, name, v);
+                        data = true;
                     }
-                    _ => (),
                 }
             }
-            let wait = if player.refresh(&h, &m, &lyrics).is_err() {
-                retries = u32::saturating_add(retries, 1);
-                (retries <= 3).then(|| Duration::from_millis(450 << (retries - 1)))
-            } else {
-                retries = 0;
-                player
-                    .retry_art
-                    .then(|| player.art_at.saturating_duration_since(Instant::now()))
-            };
-            cmd = match wait {
-                Some(wait) => rx.recv_timeout(wait).unwrap_or(Cmd::Data),
+            let now = Instant::now();
+            let due = player.deadline().is_some_and(|at| at <= now);
+            if refresh || metadata {
+                player.invalidate();
+            }
+            for reply in replies {
+                player.receive(&h, reply, now);
+            }
+            if player.timeout.is_some_and(|at| at <= now) {
+                player.invalidate();
+                player.publish(&h, None, now);
+            }
+            if player.cover.clear_at.is_some_and(|at| at <= now) {
+                player.cover.clear_at = None;
+                h.update(|s| s.art = None);
+            }
+            if refresh || data || metadata || due {
+                player.request(
+                    &h,
+                    &m,
+                    refresh || player.playback.retry_at.is_some_and(|at| at <= now),
+                    metadata,
+                );
+            }
+            cmd = match player.deadline() {
+                Some(at) => rx
+                    .recv_timeout(at.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Cmd::Data),
                 None => rx.recv().unwrap_or(Cmd::Stop),
             };
         }
@@ -297,39 +294,173 @@ pub(super) fn run(h: Hub, rx: Rx, tx: Tx, lyrics: Tx) {
         let _ = PowerManager::RemovePowerSupplyStatusChanged(t);
     }
 }
+
+pub(super) enum Reply {
+    Properties(u64, Session, Option<Properties>),
+    Art(u64, Option<Arc<Image>>),
+}
+
+struct CoverJob {
+    revision: u64,
+    props: Properties,
+}
+
+#[derive(Default)]
+struct Cover {
+    pending: bool,
+    retry_at: Option<Instant>,
+    clear_at: Option<Instant>,
+    attempts: usize,
+}
+
+fn artwork_worker(tx: Tx) -> Sender<CoverJob> {
+    let (send, jobs) = mpsc::channel::<CoverJob>();
+    std::thread::Builder::new()
+        .name("media-art".into())
+        .spawn(move || {
+            let init = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+            while let Ok(job) = jobs.recv() {
+                // Skip superseded covers after a burst of next/previous commands.
+                let latest = jobs.try_iter().last().unwrap_or(job);
+                let image = latest.props.Thumbnail().ok().and_then(read_image);
+                if tx
+                    .send(Cmd::Media(Box::new(Reply::Art(latest.revision, image))))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            if init {
+                unsafe { RoUninitialize() }
+            }
+        })
+        .expect("Не удалось создать поток обложек");
+    send
+}
+
 struct Player {
     subscribed: Vec<Subscription>,
     selected: Option<Session>,
+    playback: Playback,
+    tx: Tx,
+    lyrics: Tx,
+    covers: Sender<CoverJob>,
+    cover: Cover,
+    request_id: u64,
+    timeout: Option<Instant>,
+    queued: bool,
+    // Clicks in the small gap when the app recreates its GSMTC session.
+    deferred: VecDeque<(&'static str, Instant)>,
     last: String,
-    track: (String, String, String),
-    retry_art: bool,
-    attempts: u8,
-    // Срок следующей попытки: события плеера попытки не расходуют.
-    art_at: Instant,
-    previous_art: Option<Arc<Image>>,
 }
-impl Default for Player {
-    fn default() -> Self {
+
+impl Player {
+    fn new(tx: Tx, lyrics: Tx) -> Self {
         Self {
             subscribed: Vec::new(),
             selected: None,
+            playback: Playback::default(),
+            covers: artwork_worker(tx.clone()),
+            cover: Cover::default(),
+            tx,
+            lyrics,
+            request_id: 0,
+            timeout: None,
+            queued: false,
+            deferred: VecDeque::new(),
             last: String::new(),
-            track: Default::default(),
-            retry_art: false,
-            attempts: 0,
-            art_at: Instant::now(),
-            previous_art: None,
         }
     }
-}
-impl Player {
-    fn refresh(&mut self, h: &Shared, m: &Manager, lyrics: &Tx) -> Result<()> {
+
+    fn deadline(&self) -> Option<Instant> {
+        let read = self.timeout.or_else(|| {
+            [self.playback.retry_at, self.cover.retry_at]
+                .into_iter()
+                .flatten()
+                .min()
+        });
+        [read, self.cover.clear_at].into_iter().flatten().min()
+    }
+
+    fn invalidate(&mut self) {
+        self.request_id += 1;
+        self.timeout = None;
+        self.queued = false;
+    }
+
+    fn command(&mut self, h: &Shared, name: &'static str, amount: f32) {
+        let now = Instant::now();
+        self.invalidate();
+        self.playback.action(name, now);
+        let sent = self
+            .selected
+            .as_ref()
+            .is_some_and(|s| self.send(h, s, name, amount));
+        if !sent && matches!(name, "next" | "prev") && !self.playback.source.is_empty() {
+            self.deferred
+                .push_back((name, now + Duration::from_millis(900)));
+        }
+    }
+
+    fn send(&self, h: &Shared, s: &Session, name: &'static str, amount: f32) -> bool {
+        let op =
+            match name {
+                "next" => s.TrySkipNextAsync(),
+                "prev" => s.TrySkipPreviousAsync(),
+                "seek" => {
+                    let (start, duration) = {
+                        let state = h.state.lock().unwrap();
+                        (state.start, state.duration)
+                    };
+                    s.TryChangePlaybackPositionAsync(start.saturating_add(
+                        (amount.clamp(0., 1.) as f64 * duration as f64 * 1e7) as i64,
+                    ))
+                }
+                _ => s.TryTogglePlayPauseAsync(),
+            };
+        let Ok(op) = op else {
+            return false;
+        };
+        let tx = self.tx.clone();
+        let _ = op.when(move |_| {
+            let _ = tx.send(Cmd::Data);
+        });
+        true
+    }
+
+    fn scan(&mut self, manager: &Manager) -> Result<()> {
+        let sessions = manager.GetSessions()?;
+        let mut old = std::mem::take(&mut self.subscribed);
+        self.subscribed = sessions
+            .into_iter()
+            .map(|session| {
+                if let Some(i) = old.iter().position(|s| s.session == session) {
+                    old.swap_remove(i)
+                } else {
+                    Subscription::new(session, &self.tx)
+                }
+            })
+            .collect();
+        Ok(())
+    }
+
+    fn request(&mut self, h: &Shared, m: &Manager, scan: bool, metadata: bool) {
+        if self.timeout.is_some() {
+            self.queued = true;
+            return;
+        }
+        let now = Instant::now();
+        if scan && self.scan(m).is_err() {
+            self.selected = None;
+            self.publish(h, None, now);
+            return;
+        }
         let current = m
             .GetCurrentSession()
             .and_then(|s| s.SourceAppUserModelId())
             .unwrap_or_default()
             .to_string();
-        let facts = self
+        let facts: Vec<_> = self
             .subscribed
             .iter()
             .map(|s| {
@@ -339,98 +470,303 @@ impl Player {
                     weight: 0,
                 })
             })
-            .collect::<Vec<_>>();
+            .collect();
         let Some(i) = choose(&facts, &current, &self.last) else {
             self.selected = None;
-            self.track = Default::default();
-            self.retry_art = false;
-            h.update(|s| {
-                s.title.clear();
-                s.artist.clear();
-                s.playing = false;
-                s.can_seek = false;
-                s.art = None;
-                s.lines = Default::default();
-                s.base = 0.;
-                s.duration = 0.;
-            });
-            return Ok(());
+            self.publish(h, None, now);
+            return;
         };
-        let f = &facts[i];
-        let session = &self.subscribed[i].session;
-        self.selected = None;
-        let playing = f.status == Status::Playing;
-        if playing {
-            self.last = f.id.clone();
+        let session = self.subscribed[i].session.clone();
+        if matches!(
+            facts[i].status,
+            Status::Closed | Status::Stopped | Status::Changing | Status::Opened
+        ) {
+            self.selected = None;
+            self.publish(h, None, now);
+            return;
         }
-        let props = session.TryGetMediaPropertiesAsync()?.join()?;
-        let title = props.Title()?.to_string();
-        let artist = props.Artist()?.to_string();
-        let track = (f.id.clone(), title, artist);
-        let changed = self.track != track;
-        if changed {
-            self.track = track;
-            self.attempts = 0;
-            self.retry_art = true;
-            self.art_at = Instant::now();
-        }
-        let mut start = 0;
-        let (position, duration) = if let Ok(t) = session.GetTimelineProperties() {
-            start = t.StartTime()?.Duration;
-            let now = chrono::Utc::now().timestamp_millis() as f64 / 1000. + 11644473600.;
-            let age = now - t.LastUpdatedTime()?.UniversalTime as f64 / 1e7;
-            timeline(
-                start as f64 / 1e7,
-                t.EndTime()?.Duration as f64 / 1e7,
-                t.Position()?.Duration as f64 / 1e7,
-                age,
-                playing,
-            )
-        } else {
-            (0., 0.)
-        };
-        self.selected = Some(session.clone());
-        let resumed = playing && !h.state.lock().unwrap().playing;
-        let mut old_duration = 0.;
-        h.update(|s| {
-            old_duration = s.duration;
-            if changed {
-                s.title = self.track.1.clone();
-                s.artist = self.track.2.clone();
-                if let Some(art) = s.art.take() {
-                    self.previous_art = Some(art);
+        if facts[i].id == self.playback.source {
+            self.selected = Some(session.clone());
+            while let Some(&(name, expires)) = self.deferred.front() {
+                if now < expires && !self.send(h, &session, name, 0.) {
+                    break;
                 }
-                s.lines = Default::default()
+                self.deferred.pop_front();
             }
-            s.start = start;
-            s.duration = duration;
-            s.base = position;
-            s.stamp = Some(Instant::now());
-            s.playing = playing;
-            s.can_seek = f.weight >= 4;
+        } else {
+            self.selected = None;
+        }
+        self.request_id += 1;
+        let id = self.request_id;
+        self.timeout = Some(now + Duration::from_millis(650));
+        if metadata && !self.cover.pending {
+            self.cover.retry_at = Some(now);
+            self.cover.attempts = 0;
+        }
+        let tx = self.tx.clone();
+        let started = session.TryGetMediaPropertiesAsync().and_then(|op| {
+            op.when(move |result| {
+                let _ = tx.send(Cmd::Media(Box::new(Reply::Properties(
+                    id,
+                    session,
+                    result.ok(),
+                ))));
+            })
         });
-        let new_duration = duration as u32 > 0 && duration as u32 != old_duration as u32;
-        if playing && (resumed || changed || new_duration) {
-            let _ = lyrics.send(Cmd::Data);
+        if started.is_err() {
+            self.invalidate();
+            self.publish(h, None, now);
         }
-        if self.retry_art && Instant::now() >= self.art_at {
-            const DELAYS: [u64; 6] = [450, 900, 1800, 3500, 6000, 6000];
-            self.art_at =
-                Instant::now() + Duration::from_millis(DELAYS[usize::from(self.attempts.min(5))]);
-            self.attempts += 1;
-            let art = props.Thumbnail().ok().and_then(read_image);
-            let stale = art.as_ref().is_some_and(|im| {
-                self.previous_art
+    }
+
+    fn receive(&mut self, h: &Shared, reply: Reply, now: Instant) {
+        match reply {
+            Reply::Properties(id, session, props)
+                if id == self.request_id && self.timeout.is_some() =>
+            {
+                self.timeout = None;
+                if std::mem::take(&mut self.queued) {
+                    let _ = self.tx.send(Cmd::Data);
+                }
+                let track = props.as_ref().and_then(|p| track_info(&session, p).ok());
+                let same = track
                     .as_ref()
-                    .is_some_and(|old| old.bgra == im.bgra)
-            });
-            self.retry_art = (art.is_none() || stale) && self.attempts < 6;
-            // Картинку прошлого трека не берём сразу; у альбома она общая, поэтому
-            // со второй попытки показываем, но продолжаем ждать новую.
-            if art.is_some() && (!stale || self.attempts > 1) {
-                h.update(|s| s.art = art);
+                    .is_some_and(|t| t.source == self.playback.source);
+                if !self.publish(h, track, now) || self.playback.source.is_empty() {
+                    return;
+                }
+                if !same {
+                    self.deferred.clear();
+                }
+                self.selected = Some(session);
+                if let Some(props) = props {
+                    if !self.cover.pending && self.cover.retry_at.is_some_and(|at| now >= at) {
+                        let revision = self.playback.revision;
+                        self.cover.retry_at = None;
+                        self.cover.pending = self.covers.send(CoverJob { revision, props }).is_ok();
+                    }
+                }
+            }
+            Reply::Art(revision, image) if revision == self.playback.revision => {
+                self.cover.pending = false;
+                let old = h.state.lock().unwrap().art.clone();
+                let same = image.as_ref().zip(old.as_ref()).is_some_and(|(a, b)| {
+                    a.width == b.width && a.height == b.height && a.bgra == b.bgra
+                });
+                let missing = image.is_none();
+                if !missing {
+                    self.cover.clear_at = None;
+                    if !same {
+                        h.update(|s| s.art = image);
+                    }
+                }
+                let delays = [55, 125, 250, 500, 1000];
+                if (missing || same) && self.cover.attempts < delays.len() {
+                    self.cover.retry_at =
+                        Some(now + Duration::from_millis(delays[self.cover.attempts]));
+                    self.cover.attempts += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn publish(&mut self, h: &Shared, track: Option<Track>, now: Instant) -> bool {
+        let mut state = h.state.lock().unwrap();
+        let old_rev = self.playback.revision;
+        let resumed = !state.playing;
+        let duration = state.duration as u32;
+        if !self.playback.apply(&mut state, track, now) {
+            // Never keep a past artwork deadline spinning through a GSMTC outage.
+            if self.cover.retry_at.is_some_and(|at| at <= now) {
+                self.cover.retry_at = self.playback.retry_at;
+            }
+            return false;
+        }
+        let changed = self.playback.revision != old_rev;
+        if changed {
+            self.cover = Cover::default();
+            if self.playback.source.is_empty() {
+                self.selected = None;
+                self.deferred.clear();
+                self.last.clear();
+            } else {
+                self.cover.retry_at = Some(now);
+                self.cover.clear_at = state
+                    .art
+                    .is_some()
+                    .then_some(now + Duration::from_millis(700));
             }
         }
-        Ok(())
+        if state.playing {
+            self.last.clone_from(&self.playback.source);
+            if resumed
+                || changed
+                || (state.duration as u32 > 0 && state.duration as u32 != duration)
+            {
+                let _ = self.lyrics.send(Cmd::Data);
+            }
+        }
+        drop(state);
+        h.notify();
+        true
+    }
+}
+
+fn track_info(session: &Session, props: &Properties) -> Result<Track> {
+    let f = Facts::read(session)?;
+    let timing = || -> Result<_> {
+        let t = session.GetTimelineProperties()?;
+        let start = t.StartTime()?.Duration;
+        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000. + 11644473600.;
+        let age = now - t.LastUpdatedTime()?.UniversalTime as f64 / 1e7;
+        let (position, duration) = timeline(
+            start as f64 / 1e7,
+            t.EndTime()?.Duration as f64 / 1e7,
+            t.Position()?.Duration as f64 / 1e7,
+            age,
+            f.status == Status::Playing,
+        );
+        Ok((start, position, duration))
+    };
+    Ok(Track {
+        source: f.id,
+        title: props.Title()?.to_string(),
+        artist: props.Artist()?.to_string(),
+        status: f.status,
+        can_seek: f.weight >= 4,
+        time: timing().ok(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod transport;
+
+    fn hub() -> Shared {
+        Shared {
+            settings: Mutex::new(serde_json::json!({})),
+            state: Mutex::default(),
+            cards: Mutex::default(),
+            wake: Box::new(|| {}),
+            quit: AtomicBool::new(false),
+            banners: Mutex::new(false),
+        }
+    }
+
+    fn track(title: &str) -> Option<Track> {
+        Some(Track {
+            source: "music".into(),
+            title: title.into(),
+            artist: "artist".into(),
+            status: Status::Playing,
+            can_seek: true,
+            time: Some((0, 0., 160.)),
+        })
+    }
+
+    fn art(color: u8) -> Arc<Image> {
+        Arc::new(Image {
+            width: 1,
+            height: 1,
+            bgra: vec![0, color, 0, 255],
+        })
+    }
+
+    #[test]
+    fn late_art_cannot_replace_the_latest_cover_even_after_a_b_a() {
+        let h = hub();
+        let now = Instant::now();
+        let mut p = Player::new(mpsc::channel().0, mpsc::channel().0);
+        p.publish(&h, track("A"), now);
+        let first = p.playback.revision;
+        p.receive(&h, Reply::Art(first, Some(art(10))), now);
+        p.publish(&h, track("B"), now);
+        let second = p.playback.revision;
+        assert_eq!(h.state.lock().unwrap().title, "B");
+        assert_eq!(h.state.lock().unwrap().art.as_ref().unwrap().bgra[1], 10);
+        p.publish(&h, track("A"), now);
+        let third = p.playback.revision;
+        p.receive(&h, Reply::Art(third, Some(art(30))), now);
+        p.receive(&h, Reply::Art(first, Some(art(11))), now);
+        p.receive(&h, Reply::Art(second, Some(art(20))), now);
+        assert_eq!(h.state.lock().unwrap().art.as_ref().unwrap().bgra[1], 30);
+        assert!(p.cover.clear_at.is_none());
+        p.publish(&h, None, now);
+        p.publish(&h, None, now + Duration::from_secs(3));
+        p.receive(&h, Reply::Art(third, Some(art(31))), now);
+        assert!(h.state.lock().unwrap().art.is_none());
+        assert!(p.deadline().is_none());
+    }
+
+    #[test]
+    fn commands_while_disconnected_do_not_hold_the_service_or_target_another_app() {
+        let h = hub();
+        let mut p = Player::new(mpsc::channel().0, mpsc::channel().0);
+        p.publish(&h, track("A"), Instant::now());
+        p.command(&h, "next", 0.);
+        p.command(&h, "prev", 0.);
+        assert_eq!(p.deferred.len(), 2);
+        let now = Instant::now();
+        let mut other = track("other").unwrap();
+        other.source = "browser".into();
+        other.status = Status::Paused;
+        assert!(!p.publish(&h, Some(other), now));
+        assert_eq!(h.state.lock().unwrap().title, "A");
+        p.publish(&h, None, now + Duration::from_secs(3));
+        assert!(p.deferred.is_empty());
+    }
+
+    #[test]
+    #[ignore = "read-only check requiring an existing Windows music session with a cover"]
+    fn current_session_metadata_and_art_recover_after_a_missing_list() {
+        struct Apartment;
+        impl Drop for Apartment {
+            fn drop(&mut self) {
+                unsafe { RoUninitialize() }
+            }
+        }
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED).unwrap() };
+        let _init = Apartment;
+        let h = hub();
+        let (tx, rx) = mpsc::channel();
+        let mut p = Player::new(tx, mpsc::channel().0);
+        let m = Manager::RequestAsync().unwrap().join().unwrap();
+        let mut elapsed = Vec::new();
+        for round in 0..6 {
+            if round > 0 {
+                p.subscribed.clear();
+                p.request(&h, &m, false, false);
+                assert!(!h.state.lock().unwrap().title.is_empty());
+                let when = p.deadline().unwrap();
+                assert!(when <= Instant::now() + Duration::from_millis(100));
+                std::thread::sleep(when.saturating_duration_since(Instant::now()));
+            }
+            let start = Instant::now();
+            p.request(&h, &m, true, true);
+            let mut metadata = false;
+            loop {
+                assert!(
+                    start.elapsed() < Duration::from_secs(4),
+                    "No cover or metadata"
+                );
+                if let Cmd::Media(reply) = rx.recv_timeout(Duration::from_secs(4)).unwrap() {
+                    let is_properties = matches!(*reply, Reply::Properties(..));
+                    p.receive(&h, *reply, Instant::now());
+                    if is_properties && p.selected.is_some() && p.playback.retry_at.is_none() {
+                        elapsed.push(start.elapsed().as_micros());
+                        metadata = true;
+                    }
+                    if metadata && !p.cover.pending {
+                        break;
+                    }
+                }
+            }
+            let state = h.state.lock().unwrap();
+            assert!(!state.title.trim().is_empty() && state.art.is_some());
+        }
+        println!("Read-only session list + metadata in microseconds {elapsed:?}");
     }
 }

@@ -195,6 +195,9 @@ impl Paint<'_> {
                 );
             }
             let dir = if kind == "prev" { -1. } else { 1. };
+            let press = self.feedback.skip_amount(kind);
+            let cx = cx + dir * side * 0.095 * press;
+            let side = side * (1. - 0.16 * press);
             for offset in [-0.125, 0.125] {
                 self.play_triangle(cx + offset * side, cy, side * 0.36, dir, self.fg);
             }

@@ -5,7 +5,7 @@ mod media;
 mod notifications;
 mod online;
 mod system;
-pub use media::mediatest;
+pub use media::{mediatest, track_change_frames};
 pub use notifications::{request_notifications, restore_notifications};
 use serde_json::Value;
 use std::{
@@ -266,11 +266,11 @@ impl Shared {
         })
     }
 }
-#[derive(Clone, Copy)]
 enum Cmd {
     Action(&'static str, f32),
     Refresh,
     Data,
+    Media(Box<media::Reply>),
     Stop,
 }
 type Tx = Sender<Cmd>;

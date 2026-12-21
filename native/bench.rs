@@ -111,6 +111,8 @@ fn sample() -> Res<()> {
     media.battery = Some(68);
     media.volume = 0.32;
     media.dark = true;
+    let changes = di_services::track_change_frames();
+    let mut skipped = [false; 2];
     let rate = std::env::var("DI_BENCH_RATE").unwrap_or_else(|_| "120".to_owned());
     let hz = pacing::rate(&rate, stage.refresh_hz);
     let mut waiter = pacing::Waiter::new();
@@ -142,6 +144,18 @@ fn sample() -> Res<()> {
             _ => break,
         };
         let dt = clock.begin(now, !rows.is_empty());
+        // The last full second stays expanded. Exercise a skip, an empty
+        // session list and a return to the original track within that window.
+        if (4350..5100).contains(&t.as_millis()) {
+            let frame = ((t.as_micros() - 4_350_000) * 120 / 1_000_000) as usize;
+            media = changes[frame].clone();
+            for (i, (at, op)) in [(6, "next"), (56, "prev")].into_iter().enumerate() {
+                if frame >= at && !skipped[i] {
+                    view.feedback.press_skip(op);
+                    skipped[i] = true;
+                }
+            }
+        }
         let ([w, h, y, fade, reveal], moving) = motion.step(&cfg, mode, dt, (185., 38.), true);
         let rect = stage.rect(w, h, y);
         let radius = cfg.n("cornerRadius").min(h / 2.).min(w / 2.);
@@ -170,6 +184,14 @@ fn sample() -> Res<()> {
         })
         .map_err(err)?;
         let drawn = now.elapsed();
+        if (4400..5100).contains(&t.as_millis()) {
+            for button in ["next", "prev", "play", "seek"] {
+                assert!(
+                    view.hits.iter().any(|(_, id)| id == button),
+                    "missing {button} at {t:?}"
+                );
+            }
+        }
         window.shape_poly(&shape, stage.scale).map_err(err)?;
         let shaped = now.elapsed();
         let shadow = passive::Shadow::new(&cfg, rect, fade);
@@ -188,6 +210,7 @@ fn sample() -> Res<()> {
             total.as_micros(),
         ));
     }
+    assert_eq!(skipped, [true, true]);
     let file =
         std::path::PathBuf::from("target").join(format!("frames-{}.csv", std::process::id()));
     let mut out = BufWriter::new(

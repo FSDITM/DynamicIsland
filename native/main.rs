@@ -683,6 +683,10 @@ impl App {
                     self.tab(i)
                 }
             }
+            "prev" | "next" => {
+                self.services.action(op, 0.);
+                self.view.feedback.press_skip(name);
+            }
             _ => self.services.action(op, 0.),
         }
         Ok(())

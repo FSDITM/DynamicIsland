@@ -130,7 +130,8 @@ unsafe fn frames(dir: Option<&std::path::Path>, sequence: Option<&str>, light: b
     }
     let transition = sequence.is_some();
     let today = sequence == Some("today");
-    let expanded = matches!(sequence, Some("swap" | "today"));
+    let tracks = (sequence == Some("tracks")).then(di_services::track_change_frames);
+    let expanded = matches!(sequence, Some("swap" | "today" | "tracks"));
     let liquid_style = cfg.str("islandStyle") == "Liquid";
     if today {
         clear_track(&mut media);
@@ -247,6 +248,7 @@ unsafe fn frames(dir: Option<&std::path::Path>, sequence: Option<&str>, light: b
         let (mode, w, h, reveal, view, width, height) = if transition {
             let open = (1..46).contains(&frame);
             let mode = match sequence {
+                Some("tracks") => Mode::Player,
                 Some("card" | "swap" | "today") if open => {
                     if animated.card.is_none() {
                         animated.card = Some(Card {
@@ -370,7 +372,13 @@ unsafe fn frames(dir: Option<&std::path::Path>, sequence: Option<&str>, light: b
             view.volume.level = media.volume;
             view.indicator_opacity = 1.;
         }
-        let media = if i == 23 {
+        let media = if let Some(tracks) = &tracks {
+            if frame == 6 || frame == 56 {
+                view.feedback
+                    .press_skip(if frame == 6 { "next" } else { "prev" });
+            }
+            &tracks[frame]
+        } else if i == 23 {
             sample = media.clone();
             clear_track(&mut sample);
             &sample
@@ -410,10 +418,16 @@ unsafe fn frames(dir: Option<&std::path::Path>, sequence: Option<&str>, light: b
                 reveal,
                 &data,
                 (-1., -1.),
-                frame as f32 / 60.,
+                frame as f32 / if tracks.is_some() { 120. } else { 60. },
             );
         }
         c.rt.EndDraw(None, None).map_err(err)?;
+        if tracks.is_some() {
+            let has = |op: &str| view.hits.iter().any(|(_, id)| id == op);
+            if !media.playing || !has("next") || !has("prev") || !has("play") || !has("seek") {
+                return Err(format!("Кадр {frame}: плеер исчез во время смены трека"));
+            }
+        }
         let mut pixels = vec![0; (width * height * 4) as usize];
         bm.CopyPixels(std::ptr::null(), width * 4, &mut pixels)
             .map_err(err)?;
@@ -528,6 +542,13 @@ mod tests {
             String::from_utf8(bytes).unwrap(),
             "us,mode,width,height,present\n120,\"Card(260, 66)\",246.50,65.25,true\n"
         );
+    }
+
+    #[test]
+    fn both_themes_keep_player_controls_through_every_track_change_frame() {
+        for light in [false, true] {
+            render_case(None, Some("tracks"), light).unwrap();
+        }
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! Одна очередь D3D12 и две поверхности композиции. D3D11On12 выполняет
 //! переходы состояний при передаче буфера между Direct2D и DXGI.
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use windows::{
     core::*,
     Win32::{
@@ -194,6 +194,7 @@ pub struct Canvas {
     layouts: HashMap<String, CachedLayout>,
     fonts: Option<Rc<IslandFonts>>,
     pub alpha: f32,
+    mark_bitmap: OnceCell<ID2D1Bitmap>,
     // Кисти привязаны к текущей поверхности, сбрасываются вместе с Canvas.
     rounded_image: RefCell<Option<(Arc<di_services::Image>, ID2D1BitmapBrush)>>,
     light_wash: RefCell<Option<(u32, ID2D1RadialGradientBrush)>>,
@@ -203,6 +204,45 @@ pub struct Canvas {
     measured: RefCell<HashMap<String, (u32, bool, f32)>>,
     /// Segoe Fluent Icons есть не на всех Windows 10.
     icons: &'static str,
+}
+
+// Декодированные пиксели общие для меню и настроек. Сама текстура
+// Direct2D принадлежит конкретной поверхности и живёт вместе с Canvas.
+fn app_icon() -> &'static di_services::Image {
+    static ICON: OnceLock<di_services::Image> = OnceLock::new();
+    ICON.get_or_init(|| {
+        let rgba = image::load_from_memory_with_format(
+            include_bytes!("ui/art/app-icon.png"),
+            image::ImageFormat::Png,
+        )
+        .expect("Встроенный значок приложения")
+        .into_rgba8();
+        let (width, height) = rgba.dimensions();
+        let mut bgra = rgba.into_raw();
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            let alpha = u16::from(px[3]);
+            for ch in &mut px[..3] {
+                *ch = ((u16::from(*ch) * alpha + 127) / 255) as u8;
+            }
+        }
+        di_services::Image {
+            width,
+            height,
+            bgra,
+        }
+    })
+}
+
+#[test]
+fn cached_icon_has_transparent_corners_and_premultiplied_edges() {
+    let icon = app_icon();
+    assert!(std::ptr::eq(icon, app_icon()));
+    assert_eq!((icon.width, icon.height), (96, 96));
+    assert_eq!(&icon.bgra[..4], &[0; 4]);
+    let mut pixels = icon.bgra.chunks_exact(4);
+    assert!(pixels.clone().any(|px| (1..255).contains(&px[3])));
+    assert!(pixels.all(|px| px[..3].iter().all(|&ch| ch <= px[3])));
 }
 
 // Регистрация переживает форматы текста и коллекцию, включая ранний выход
@@ -334,6 +374,7 @@ impl Canvas {
                 formats: HashMap::new(),
                 layouts: HashMap::new(),
                 alpha: 1.,
+                mark_bitmap: OnceCell::new(),
                 rounded_image: RefCell::default(),
                 light_wash: RefCell::default(),
                 sky_shade: RefCell::default(),
@@ -373,36 +414,17 @@ impl Canvas {
             }
         }
     }
-    /// Тот же знак, что на AppIcon.ico, без потери резкости при масштабировании.
+    /// Используем тот же рисунок, что и в 96-пиксельном слое AppIcon.ico.
     pub fn mark(&self, x: f32, y: f32, side: f32) {
-        let scale = side / 40.;
-        let rounded = |dx, dy, w, h, rad, ink| {
-            self.round(
-                Rect(x + dx * scale, y + dy * scale, w * scale, h * scale),
-                rad * scale,
-                ink,
-                0.,
-            );
-        };
-        rounded(0., 0., 40., 40., 10., 0xff171512);
-        self.round(
-            Rect(x + 0.5, y + 0.5, side - 1., side - 1.),
-            9.5 * scale,
-            0x29ffffff,
-            0.9,
-        );
-        rounded(4., 14., 32., 12., 6., 0xfff4f1ea);
-        for (i, h) in [4., 7., 5.].into_iter().enumerate() {
-            rounded(
-                10. + 3.6 * i as f32,
-                20. - h / 2.,
-                1.65,
-                h,
-                0.82,
-                0xff171512,
-            );
+        if self.mark_bitmap.get().is_none() {
+            let src = app_icon();
+            if let Some(bitmap) = self.upload(src.width, src.height, &src.bgra) {
+                let _ = self.mark_bitmap.set(bitmap);
+            }
         }
-        rounded(26.5, 17.5, 5., 5., 2.5, 0xffff6b4c);
+        if let Some(bitmap) = self.mark_bitmap.get() {
+            self.draw_bitmap(Rect(x, y, side, side), bitmap);
+        }
     }
     pub fn gradient(&self, r: Rect, radius: f32, top: u32, bottom: u32) {
         if r.2 <= 0. || r.3 <= 0. {

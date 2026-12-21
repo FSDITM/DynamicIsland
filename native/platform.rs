@@ -453,9 +453,26 @@ fn tray_handles_keyboard_and_monitors_left_of_primary_without_double_open() {
     assert_eq!(tray_point(pos, v4(WM_MOUSEMOVE)), None);
 }
 
+fn tray_icon(dpi: u32) -> Result<Owned<HICON>> {
+    unsafe {
+        // LR_SHARED может вернуть уже загруженный значок класса другого размера.
+        // Приватный HICON освобождается при смене DPI и при закрытии окна.
+        let handle = LoadImageW(
+            Some(GetModuleHandleW(None)?.into()),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            GetSystemMetricsForDpi(SM_CXSMICON, dpi),
+            GetSystemMetricsForDpi(SM_CYSMICON, dpi),
+            LR_DEFAULTCOLOR,
+        )?;
+        Ok(Owned::new(HICON(handle.0)))
+    }
+}
+
 pub struct Window {
     pub hwnd: HWND,
     tray: NOTIFYICONDATAW,
+    tray_icon: Option<(u32, Owned<HICON>)>,
     region: Option<[i32; 5]>,
     pub taskbar: u32,
 }
@@ -517,6 +534,7 @@ impl Window {
             let mut win = Self {
                 hwnd,
                 tray,
+                tray_icon: None,
                 region: None,
                 taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
             };
@@ -527,8 +545,16 @@ impl Window {
             Ok(win)
         }
     }
-    pub fn add_icon(&self) -> bool {
+    pub fn add_icon(&mut self) -> bool {
         unsafe {
+            let dpi = GetDpiForSystem();
+            if self.tray_icon.as_ref().is_none_or(|(last, _)| *last != dpi) {
+                // При ошибке остаётся предыдущий значок либо общий значок класса.
+                if let Ok(icon) = tray_icon(dpi) {
+                    self.tray.hIcon = *icon;
+                    self.tray_icon = Some((dpi, icon));
+                }
+            }
             let ready = Shell_NotifyIconW(NIM_ADD, &self.tray).as_bool()
                 || Shell_NotifyIconW(NIM_MODIFY, &self.tray).as_bool();
             if ready {
