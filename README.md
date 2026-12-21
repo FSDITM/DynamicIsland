@@ -1,23 +1,35 @@
-<img align="right" src="docs/app-icon.png" width="104" alt="Значок DynamicIsland">
+<div align="center">
+  <img src="docs/app-icon.png" width="128" alt="DynamicIsland">
+  <h1>DynamicIsland</h1>
+  <p><strong>Живой остров для Windows</strong> с плеером, заметками, буфером и быстрыми инструментами.</p>
+  <p>Плавная DirectComposition-анимация, управление медиа и аккуратный интерфейс, который не мешает работе.</p>
+  <p>
+    <a href="https://github.com/FSDITM/DynamicIsland/releases/latest"><img src="https://img.shields.io/github/v/release/FSDITM/DynamicIsland?style=for-the-badge&logo=github&label=релиз" alt="Последний релиз"></a>
+    <a href="https://github.com/FSDITM/DynamicIsland/releases/latest"><img src="https://img.shields.io/github/downloads/FSDITM/DynamicIsland/total?style=for-the-badge&logo=windows&label=скачиваний" alt="Скачивания"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/FSDITM/DynamicIsland?style=for-the-badge&label=лицензия" alt="MIT"></a>
+  </p>
+  <p><a href="https://github.com/FSDITM/DynamicIsland/releases/latest">Скачать 3.0.0</a> · <a href="#возможности-30">Что нового</a> · <a href="#сборка">Собрать из исходников</a> · <a href="CHANGELOG.md">История версий</a></p>
+</div>
 
-# DynamicIsland
+![Плеер DynamicIsland с обложкой, прогрессом и управлением треками](docs/banner.png)
 
-Остров для Windows с часами, плеером и быстрым доступом к инструментам.
-Наведите указатель на остров, чтобы раскрыть панель. Когда музыка играет, здесь
-можно переключать треки и перематывать запись. Без музыки на главной видны
-время, дата и погода. Нажмите на температуру, чтобы открыть прогноз.
+## Возможности 3.0
 
-![Плеер с обложкой и перемоткой](docs/banner.png)
-
-[Анимация плеера](docs/island.gif) · [Установка](#установка) · [Настройки](#настройки) · [Сборка](#сборка) · [История версий](CHANGELOG.md)
+- Плеер, обложка, прогресс и быстрые `next/prev` без вспышки часов или погоды при смене трека.
+- Цель отрисовки 120 FPS с режимом «Авто» и паузой в покое.
+- Вкладки для буфера, полки, текста, заметок, управления, погоды и инструментов.
+- Новый редактор заметок с папками, автосохранением, маркером, задачами, масштабом и закреплением.
+- Красивый выбор приложений для скрытия острова с поиском, иконками и режимами «Полоска» или «Скрыть».
+- Иконка заката и звуковой волны во всех размерах Windows, в трее, настройках и установщике.
+- Снимки, запись экрана, GIF, OCR, QR, быстрые команды и системные сочетания клавиш.
 
 ## Установка
 
-Для версии 2.3.1 нужны Windows 10 x64 от сборки 19041 или Windows 11 и поддержка Direct3D 12.
-В исполняемый файл встроены шрифты Rubik и иллюстрации.
+Для версии 3.0.0 нужны Windows 10 x64 от сборки 19041 или Windows 11, поддержка Direct3D 12 и Microsoft Visual C++ Redistributable x64.
+В исполняемый файл встроены шрифты Rubik и иллюстрации. Если Visual C++ Redistributable ещё не установлен, его можно взять на [странице Microsoft](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 
-- **Установщик** `DynamicIsland-2.3.1-setup.exe` устанавливает программу для текущего пользователя и добавляет ярлык в меню «Пуск». Установщик не подписан.
-- **Архив** `DynamicIsland-2.3.1-win-x64.zip` можно распаковать в отдельную папку и запустить `DynamicIsland.exe`.
+- **Установщик** `DynamicIsland-3.0.0-setup.exe` устанавливает программу для текущего пользователя и добавляет ярлык в меню «Пуск». Установщик не подписан.
+- **Архив** `DynamicIsland-3.0.0-win-x64.zip` можно распаковать в отдельную папку и запустить `DynamicIsland.exe`.
 
 При обновлении через установщик закройте остров через «Выйти» в трее.
 При повторном запуске EXE открываются настройки уже работающего экземпляра.
@@ -147,6 +159,7 @@ Visual Studio Build Tools с компонентами C++ и Windows SDK.
 Выполните из корня репозитория в PowerShell.
 
 ```powershell
+cargo fmt --all -- --check
 cargo test --workspace --release --locked
 cargo build --release --locked
 .\target\release\DynamicIsland.exe --settings

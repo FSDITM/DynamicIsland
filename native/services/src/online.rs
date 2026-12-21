@@ -30,7 +30,7 @@ pub(super) fn get(host: &'static str, path: &str) -> Option<Value> {
     let clock = Instant::now();
     unsafe {
         let s = Http::new(WinHttpOpen(
-            w!("DynamicIsland/2.1.1 (+https://github.com/FSDITM/DynamicIsland)"),
+            w!("DynamicIsland (+https://github.com/FSDITM/DynamicIsland)"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),

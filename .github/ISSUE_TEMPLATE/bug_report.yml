@@ -1,0 +1,45 @@
+name: Bug report
+description: Сообщить о воспроизводимой ошибке DynamicIsland
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Опиши проблему так, чтобы её можно было воспроизвести на чистом шаге.
+  - type: input
+    id: version
+    attributes:
+      label: Версия
+      description: Номер из меню «О программе» или имя установщика.
+      placeholder: 3.0.0
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как воспроизвести
+      description: Команды, клики и последовательность действий.
+      placeholder: |
+        1. Запустить...
+        2. Открыть...
+        3. Нажать...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Ожидаемый результат
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Фактический результат
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Среда
+      description: Версия Windows, видеокарта, масштаб интерфейса и источник установки.
