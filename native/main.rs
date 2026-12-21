@@ -4,6 +4,7 @@ mod gpu;
 mod keyboard;
 mod liquid;
 mod motion;
+mod passive;
 mod platform;
 mod prefs;
 mod preview;
@@ -17,13 +18,13 @@ use motion::{Mode, Motion};
 use platform::*;
 use prefs::Prefs;
 use serde_json::{json, Value};
+use std::rc::{Rc, Weak};
 use std::{
     collections::VecDeque,
     io::Write,
     sync::mpsc::{self, Receiver},
     time::{Duration as D, Instant},
 };
-use std::rc::{Rc, Weak};
 use ui::{Data, View};
 use windows::{
     core::*,
@@ -51,7 +52,7 @@ fn main() {
 fn run() -> Res<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     // Неизвестный или неполный аргумент никогда не запускает обычный режим.
-    match args.as_slice() {
+    let open_settings = match args.as_slice() {
         [m] if m == "--mediatest" => {
             return di_services::mediatest()
                 .then_some(())
@@ -75,16 +76,22 @@ fn run() -> Res<()> {
             di_services::restore_notifications(&mut c)?;
             return config::save(&c).map_err(err);
         }
-        [] => {}
+        [m] if m == "--settings" => true,
+        [] => false,
         _ => return Err("Неверные параметры".into()),
-    }
+    };
     let Some(_guard) = Instance::take().map_err(err)? else {
-        return Ok(());
+        return Instance::open_settings().map_err(err);
     };
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         OleInitialize(None).map_err(err)?;
-        let result = App::new().and_then(|mut app| app.run());
+        let result = App::new().and_then(|mut app| {
+            if open_settings {
+                app.dispatch("settings");
+            }
+            app.run()
+        });
         OleUninitialize();
         result
     }
@@ -95,7 +102,9 @@ struct App {
     services: Rc<Services>,
     tools: Tools,
     prefs: Option<Prefs>,
+    unavailable_keys: Vec<usize>,
     gpu: Option<Gpu>,
+    passive: passive::Passive,
     window: Window,
     cfg: Value,
     stage: Stage,
@@ -150,7 +159,7 @@ impl App {
         window.place(&stage, &cfg).map_err(err)?;
         let motion = Motion::start(&cfg);
         let rect = stage.rect(cfg.n("restWidth"), cfg.n("restHeight"), cfg.n("topOffset"));
-        let bad = register(hwnd, &cfg);
+        let (unavailable_keys, bad) = register(hwnd, &cfg);
         let capture = Capture::new(addr, &cfg);
         if cfg.on("showNotifications") {
             di_services::request_notifications()
@@ -167,7 +176,9 @@ impl App {
             services,
             tools,
             prefs: None,
+            unavailable_keys,
             gpu: Some(gpu),
+            passive: passive::Passive::default(),
             window,
             cfg,
             stage,
@@ -199,9 +210,9 @@ impl App {
         app.update();
         Ok(app)
     }
-    /// Вид «жидкая челка»: растёт из верхнего края экрана.
+    /// Чёлка прилегает к выбранному краю экрана.
     fn notch_style(&self) -> bool {
-        self.cfg.str("islandStyle") == "Liquid" && !self.stage.bottom
+        self.cfg.str("islandStyle") == "Liquid"
     }
     fn toast(&mut self, title: String) {
         self.enqueue(
@@ -232,7 +243,10 @@ impl App {
             self.view.alarm = false;
             self.dirty = true
         }
-        let volume = self.state.volume_feedback.is_some_and(|t| now < t + D::from_millis(1100));
+        let volume = self
+            .state
+            .volume_feedback
+            .is_some_and(|t| now < t + D::from_millis(1100));
         if self.view.card.is_none() && !volume && !self.hidden && !self.watch.full {
             if let Some((card, alarm)) = self.queue.pop_front() {
                 self.until = now + D::from_secs_f32(card.seconds.clamp(1., 60.));
@@ -260,6 +274,8 @@ impl App {
             }
         }
         self.state = s;
+        self.tools
+            .set_light(ui::light_theme(&self.cfg, self.state.dark));
         while let Some(c) = self.services.pop_card() {
             self.enqueue(c, false)
         }
@@ -284,7 +300,11 @@ impl App {
                     });
                     self.enqueue(
                         Card {
-                            kind: if timer { di_services::CardKind::Timer } else { di_services::CardKind::Reminder },
+                            kind: if timer {
+                                di_services::CardKind::Timer
+                            } else {
+                                di_services::CardKind::Reminder
+                            },
                             title,
                             subtitle,
                             seconds: 20.,
@@ -321,6 +341,7 @@ impl App {
         self.dirty = true
     }
     fn rebuild(&mut self, cfg: &Value) -> Res<()> {
+        self.passive = passive::Passive::default();
         let s = Stage::new(cfg).map_err(err)?;
         // На окно может быть только одна цель: старую освобождаем до новой.
         self.gpu = None;
@@ -356,8 +377,11 @@ impl App {
         if cfg.on("showNotifications") && !self.cfg.on("showNotifications") {
             di_services::request_notifications()
         }
-        if KEYS.iter().any(|k| cfg[*k] != self.cfg[*k]) || cfg["volumeKeys"] != self.cfg["volumeKeys"] {
-            let bad = register(self.window.hwnd, &cfg);
+        if KEYS.iter().any(|k| cfg[*k] != self.cfg[*k])
+            || cfg["volumeKeys"] != self.cfg["volumeKeys"]
+        {
+            let (unavailable, bad) = register(self.window.hwnd, &cfg);
+            self.unavailable_keys = unavailable;
             if !bad.is_empty() {
                 self.toast(format!("Заняты клавиши: {}", bad.join(", ")))
             }
@@ -389,6 +413,11 @@ impl App {
         self.services.configure(cfg.clone());
         self.capture.update(&cfg);
         self.cfg = cfg;
+        self.tools
+            .set_light(ui::light_theme(&self.cfg, self.state.dark));
+        if let Some(prefs) = &mut self.prefs {
+            prefs.redraw();
+        }
         self.watch = Watch::default();
         self.dirty = true;
         Ok(())
@@ -446,7 +475,9 @@ impl App {
             "settings" | "city" => {
                 self.services.action("controls", 0.);
                 if !self.prefs.as_ref().is_some_and(Prefs::visible) {
-                    self.prefs = Some(Prefs::open().map_err(err)?)
+                    self.prefs = Some(Prefs::open(&self.cfg, self.state.dark).map_err(err)?)
+                } else if let Some(prefs) = &mut self.prefs {
+                    prefs.activate();
                 }
                 if name == "city" {
                     if let Some(p) = &mut self.prefs {
@@ -463,15 +494,24 @@ impl App {
                 self.tools.command(
                     prefill,
                     &self.cfg,
-                    self.capture.clips().iter().map(|c| (c.id, c.full_text())).collect(),
+                    self.capture
+                        .clips()
+                        .iter()
+                        .map(|c| (c.id, c.full_text()))
+                        .collect(),
                 );
             }
             "timer" => {
-                if self.view.card.as_ref().is_some_and(|c| c.kind == di_services::CardKind::Timer) {
+                if self
+                    .view
+                    .card
+                    .as_ref()
+                    .is_some_and(|c| c.kind == di_services::CardKind::Timer)
+                {
                     self.view.take_card();
                 }
                 self.tools.start_timer(index as u32)
-            },
+            }
             "stop" => self.tools.stop_timer(),
             "forget" => self.tools.remove(arg),
             "new" | "edit" => self.tools.edit(
@@ -605,16 +645,29 @@ impl App {
             "bt" => self.services.action("bluetooth", 0.),
             "pass" | "style" => {
                 let mut cfg = self.cfg.clone();
-                if name == "pass" {
+                let message = if name == "pass" {
                     let on = !cfg.on("passThrough");
                     cfg["passThrough"] = json!(on);
-                    self.toast(if on { "Сквозной режим включён" } else { "Сквозной режим выключен" }.into());
+                    if on {
+                        "Сквозной режим включён"
+                    } else {
+                        "Сквозной режим выключен"
+                    }
                 } else {
-                    let next = if cfg.str("islandStyle") == "Liquid" { "Classic" } else { "Liquid" };
+                    let next = if cfg.str("islandStyle") == "Liquid" {
+                        "Classic"
+                    } else {
+                        "Liquid"
+                    };
                     cfg["islandStyle"] = json!(next);
-                    self.toast(if next == "Liquid" { "Вид: чёлка" } else { "Вид: классический" }.into());
-                }
-                self.change(cfg)?
+                    if next == "Liquid" {
+                        "Чёлка"
+                    } else {
+                        "Капсула"
+                    }
+                };
+                self.change(cfg)?;
+                self.toast(message.into())
             }
             id if id.starts_with("tab") => {
                 if let Ok(i @ 0..=7) = id[3..].parse() {
@@ -626,9 +679,9 @@ impl App {
         Ok(())
     }
     fn shelf_moved(&self, x: f32, y: f32) -> bool {
-        self.press.as_ref().is_some_and(|(_, x0, y0)| {
-            (x - x0).abs().max((y - y0).abs()) >= 4.
-        })
+        self.press
+            .as_ref()
+            .is_some_and(|(_, x0, y0)| (x - x0).abs().max((y - y0).abs()) >= 4.)
     }
 
     fn begin_shelf_drag(&mut self, x: f32, y: f32) {
@@ -636,7 +689,9 @@ impl App {
             return;
         }
         if let Some((op, ..)) = self.press.take() {
-            unsafe { let _ = ReleaseCapture(); }
+            unsafe {
+                let _ = ReleaseCapture();
+            }
             self.dispatch(&op);
         }
     }
@@ -644,6 +699,7 @@ impl App {
     fn input(&mut self, m: u32, w: usize, l: isize) {
         match m {
             WAKE => self.update(),
+            OPEN_PREFS => self.dispatch("settings"),
             WM_CLOSE => self.dispatch("quit"),
             WM_HOTKEY => {
                 if let Some((action, delta)) = volume_key(w) {
@@ -684,8 +740,20 @@ impl App {
                         return;
                     }
                 }
-                if m != TRAY || matches!(l as u32, WM_LBUTTONUP | WM_RBUTTONUP) {
-                    if let Some(op) = self.window.menu(&self.cfg) {
+                let point = if m == TRAY {
+                    tray_point(w, l)
+                } else {
+                    Some(MenuPoint::Cursor)
+                };
+                if let Some(point) = point {
+                    if let Some(op) = self.window.menu(
+                        &self.cfg,
+                        ui::light_theme(&self.cfg, self.state.dark),
+                        self.hidden,
+                        self.capture.recording().is_some(),
+                        &self.unavailable_keys,
+                        point,
+                    ) {
                         self.dispatch(op)
                     }
                 }
@@ -829,7 +897,14 @@ impl App {
                     DispatchMessageW(&msg);
                     // Захватываем мышь до следующего сообщения. Иначе быстрый
                     // жест может завершиться ещё до обработки нажатия.
-                    if matches!(msg.message, WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE) {
+                    if matches!(
+                        msg.message,
+                        WM_LBUTTONDOWN
+                            | WM_MOUSEMOVE
+                            | WM_LBUTTONUP
+                            | WM_CAPTURECHANGED
+                            | WM_CANCELMODE
+                    ) {
                         while let Some((_, m, w, l)) = platform::input() {
                             self.input(m, w, l);
                         }
@@ -842,7 +917,11 @@ impl App {
             if self.quit {
                 break;
             }
-            if self.prefs.as_mut().is_some_and(|p| p.refresh(&self.cfg).is_err()) {
+            if self
+                .prefs
+                .as_mut()
+                .is_some_and(|p| p.refresh(&self.cfg, self.state.dark).is_err())
+            {
                 self.prefs = None
             }
             let now = Instant::now();
@@ -858,6 +937,14 @@ impl App {
                 let t = chrono::Local::now().timestamp() / 60;
                 self.dirty |=
                     t != minute || self.view.timer.is_some() || self.view.recording.is_some();
+                // У системных медиасессий события позиции бывают только
+                // при перемотке. В покое шкале достаточно одного кадра в секунду.
+                self.dirty |= self.state.playing
+                    && self.state.duration > 0.
+                    && (self.mode == Mode::Notch
+                        || self.mode == Mode::Rest
+                            && !self.notch_style()
+                            && matches!(self.cfg.str("pillMusic"), "Wide" | "Mini"));
                 minute = t;
                 tick = now + D::from_secs(1);
                 if self.cfg.on("showMetrics") {
@@ -916,13 +1003,21 @@ impl App {
             let inside = zone.contains(probe.0, probe.1) && !pass;
             let auto = self.cfg.on("autoHide");
             if auto {
-                let edge = at_edge(mouse, self.rect, self.stage.height as f32 / self.stage.scale, self.stage.bottom);
+                let edge = at_edge(
+                    mouse,
+                    self.rect,
+                    self.stage.height as f32 / self.stage.scale,
+                    self.stage.bottom,
+                );
                 if edge {
                     self.edge_since.get_or_insert(now);
                 } else {
                     self.edge_since = None
                 }
-                if self.edge_since.is_some_and(|t| now.duration_since(t).as_millis() >= 300) {
+                if self
+                    .edge_since
+                    .is_some_and(|t| now.duration_since(t).as_millis() >= 300)
+                {
                     self.edge_open = true
                 }
                 if inside || edge || !collapsed_now {
@@ -970,12 +1065,16 @@ impl App {
                     || self.motion.closing()
             });
             let keyboard = self.state.keyboard.as_ref();
-            let volume_stamp = self.state.volume_feedback
+            let volume_stamp = self
+                .state
+                .volume_feedback
                 .filter(|start| keyboard.is_none_or(|(t, _)| t <= start))
                 .filter(|start| *start + D::from_millis(1100) > now);
             let volume = volume_stamp.is_some();
             let indicator = if let Some(stamp) = volume_stamp {
-                self.view.volume.frame(now, stamp, self.state.volume, &self.cfg)
+                self.view
+                    .volume
+                    .frame(now, stamp, self.state.volume, &self.cfg)
             } else {
                 keyboard::Timing::at(now, keyboard, &self.cfg)
             };
@@ -986,7 +1085,9 @@ impl App {
                 Mode::Rest
             } else if let Some(card) = &self.view.card {
                 ui::card_mode(card, self.view.alarm, &self.cfg, |text, size, bold| {
-                    self.gpu.as_ref().map_or(260., |gpu| gpu.canvas.measure(text, size, bold))
+                    self.gpu
+                        .as_ref()
+                        .map_or(260., |gpu| gpu.canvas.measure(text, size, bold))
                 })
             } else if hover || self.peek > now || self.slide.is_some() || self.press.is_some() {
                 if self.view.tab == 0 {
@@ -994,7 +1095,9 @@ impl App {
                 } else {
                     let height = if self.view.tab == 2 {
                         let count = self.capture.shelf().len().min(5) as u16;
-                        (96 + count * 34).max(160).min(self.cfg.n("panelHeight") as u16)
+                        (96 + count * 34)
+                            .max(160)
+                            .min(self.cfg.n("panelHeight") as u16)
                     } else {
                         self.cfg.n("panelHeight") as u16
                     };
@@ -1021,12 +1124,15 @@ impl App {
                 self.dirty = true;
             }
             if mode != self.mode {
-                self.collapsed = matches!(mode, Mode::Rest | Mode::Hidden | Mode::Notch)
-                    .then_some(now);
+                self.collapsed =
+                    matches!(mode, Mode::Rest | Mode::Hidden | Mode::Notch).then_some(now);
                 self.mode = mode;
                 self.dirty = true;
             }
-            if self.collapsed.is_some_and(|t| now.duration_since(t).as_secs() >= 6) {
+            if self
+                .collapsed
+                .is_some_and(|t| now.duration_since(t).as_secs() >= 6)
+            {
                 self.collapsed = None;
                 self.view.tab = 0;
                 self.view.text.clear();
@@ -1047,70 +1153,110 @@ impl App {
                     eprintln!("{e}")
                 }
             }
+            let click_through = passive::requested(&self.cfg, mode);
+            self.dirty |= self.passive.retry_due(now) && mode != Mode::Hidden;
             if self.dirty || now >= next && (active || scrolling || music) {
                 let dt = if active {
                     now.duration_since(last).as_secs_f32()
                 } else {
                     1. / 60.
                 };
-                let ([w, h, y, fade, reveal], moving) = self.motion.step(&self.cfg, mode, dt, motion::rest_size(&self.cfg, &self.state), self.notch_style());
+                let ([w, h, y, fade, reveal], moving) = self.motion.step(
+                    &self.cfg,
+                    mode,
+                    dt,
+                    motion::rest_size(&self.cfg, &self.state),
+                    self.notch_style(),
+                );
                 self.rect = self.stage.rect(w, h, y);
                 active = moving
-                    || (indicator.moving && matches!(mode, Mode::Rest | Mode::Player | Mode::Panel(..)));
+                    || (indicator.moving
+                        && matches!(mode, Mode::Rest | Mode::Player | Mode::Panel(..)));
                 last = now;
                 let rad = self.cfg.n("cornerRadius").min(h / 2.).min(w / 2.);
                 let visible = mode != Mode::Hidden && fade > 0.01;
                 let outline = (visible && self.notch_style())
-                    .then(|| liquid::outline(self.rect, rad));
-                let click_through = self.cfg.on("passThrough") && matches!(mode, Mode::Rest | Mode::Notch);
-                let shaped = match &outline {
-                    Some(shape) if !click_through => self.window.shape_poly(shape, self.stage.scale),
-                    _ => self.window.shape(
-                        if visible && !click_through { self.rect } else { Rect::default() },
-                        rad,
-                        self.stage.scale,
-                    ),
-                };
-                if let Err(e) = shaped {
-                    eprintln!("{e}")
-                }
-                if visible {
+                    .then(|| liquid::outline(self.rect, rad, self.stage.bottom));
+                if !visible {
+                    self.passive
+                        .hide(self.cfg.on("passThrough") || self.cfg.n("shadowStrength") > 0.);
+                    if let Err(e) = self.window.shape(Rect::default(), 0., 1.) {
+                        eprintln!("{e}");
+                    }
+                } else {
                     let data = Data {
                         shape: outline.as_deref(),
+                        unavailable_keys: &self.unavailable_keys,
                         cfg: &self.cfg,
                         media: &self.state,
                         clips: self.capture.clips(),
                         shelf: self.capture.shelf(),
                         colors: self.capture.colors(),
                     };
-                    let failed = self.gpu.as_mut().is_some_and(|gpu| {
-                        gpu.draw(|c| {
-                            self.view.draw(
-                                c,
-                                self.rect,
-                                rad,
-                                mode,
-                                fade,
-                                reveal,
-                                &data,
-                                mouse,
-                                born.elapsed().as_secs_f32(),
-                            )
-                        })
-                        .is_err()
-                    });
-                    active |= self.view.swap.is_some() && self.gpu.is_some();
-                    if failed {
-                        // Графика пересоздастся на следующих кругах, приложение живёт.
-                        self.gpu = None;
-                    }
+                    let phase = born.elapsed().as_secs_f32();
+                    let shadow = passive::Shadow::new(&self.cfg, self.rect, fade);
+                    let mut paint = |c: &mut gpu::Canvas| {
+                        self.view
+                            .draw(c, self.rect, rad, mode, fade, reveal, &data, mouse, phase);
+                    };
+                    // Окно DirectComposition теряет одновременно ввод и изображение.
+                    // Освобождаем регион только после готового кадра во втором окне.
+                    let layered = click_through
+                        && self.passive.draw(
+                            self.window.hwnd,
+                            &self.stage,
+                            &self.cfg,
+                            shadow,
+                            data.shape,
+                            Some(&mut paint),
+                        )
+                        && self
+                            .window
+                            .shape(Rect::default(), 0., 1.)
+                            .map_err(|e| eprintln!("{e}"))
+                            .is_ok();
+                    let rendered = if layered {
+                        true
+                    } else {
+                        let ready = self.gpu.as_mut().is_some_and(|gpu| gpu.draw(paint).is_ok());
+                        if !ready {
+                            // Графика пересоздастся на следующих кругах, приложение живёт.
+                            self.gpu = None;
+                        }
+                        let region = match &outline {
+                            _ if !ready => self.window.shape(Rect::default(), 0., 1.),
+                            Some(shape) => self.window.shape_poly(shape, self.stage.scale),
+                            None => self.window.shape(self.rect, rad, self.stage.scale),
+                        };
+                        if let Err(e) = region {
+                            eprintln!("{e}");
+                        }
+                        if ready && !click_through {
+                            self.passive.draw(
+                                self.window.hwnd,
+                                &self.stage,
+                                &self.cfg,
+                                shadow,
+                                data.shape,
+                                None,
+                            );
+                        } else {
+                            self.passive.hide(true);
+                        }
+                        ready
+                    };
+                    active |=
+                        (self.view.swap.is_some() || self.view.selection.moving()) && rendered;
                     if let Some(test) = &mut hover_test {
-                        test.frame(now.duration_since(born), mode, self.rect, !failed && self.gpu.is_some());
+                        test.frame(now.duration_since(born), mode, self.rect, rendered);
                     }
                     count += 1
                 }
                 self.dirty = false;
-                next = now + D::from_millis(motion::interval(active, self.view.scrolling && lyrics, music) as u64);
+                next = now
+                    + D::from_millis(
+                        motion::interval(active, self.view.scrolling && lyrics, music) as u64,
+                    );
                 // Если Present не ждал развёртку, не даём циклу крутиться вхолостую.
                 if active || lyrics && self.view.scrolling {
                     let floor = D::from_millis(6);
@@ -1120,11 +1266,21 @@ impl App {
             let deadline = if active || scrolling || music {
                 next
             } else {
-                let poll = if auto { 40 } else if inside { 32 } else { 330 };
+                let poll = if auto {
+                    40
+                } else if inside {
+                    32
+                } else {
+                    330
+                };
                 tick.min(Instant::now() + D::from_millis(poll))
             };
             let deadline = indicator.wake.map_or(deadline, |at| deadline.min(at));
-            let deadline = if self.view.card.is_some() { deadline.min(self.until) } else { deadline };
+            let deadline = if self.view.card.is_some() {
+                deadline.min(self.until)
+            } else {
+                deadline
+            };
             let wait = deadline
                 .saturating_duration_since(Instant::now())
                 .as_micros()
@@ -1156,18 +1312,18 @@ fn end_session() {
     }
 }
 
-fn at_edge(mouse: (f32,f32), rect: Rect, height: f32, bottom: bool) -> bool {
+fn at_edge(mouse: (f32, f32), rect: Rect, height: f32, bottom: bool) -> bool {
     let y = if bottom { height - mouse.1 } else { mouse.1 };
-    (0. ..=1.5).contains(&y) && (rect.0-20. ..=rect.0+rect.2+20.).contains(&mouse.0)
+    (0. ..=1.5).contains(&y) && (rect.0 - 20. ..=rect.0 + rect.2 + 20.).contains(&mouse.0)
 }
 
 #[test]
-fn edge_respects_monitor_and_anchor(){
-    let r=Rect(100.,0.,250.,38.);
-    assert!(at_edge((150.,0.),r,400.,false));
-    assert!(at_edge((150.,399.),r,400.,true));
-    assert!(!at_edge((150.,0.),r,400.,true));
-    assert!(!at_edge((150.,-1.),r,400.,false));
-    assert!(!at_edge((150.,401.),r,400.,true));
-    assert!(!at_edge((450.,0.),r,400.,false));
+fn edge_respects_monitor_and_anchor() {
+    let r = Rect(100., 0., 250., 38.);
+    assert!(at_edge((150., 0.), r, 400., false));
+    assert!(at_edge((150., 399.), r, 400., true));
+    assert!(!at_edge((150., 0.), r, 400., true));
+    assert!(!at_edge((150., -1.), r, 400., false));
+    assert!(!at_edge((150., 401.), r, 400., true));
+    assert!(!at_edge((450., 0.), r, 400., false));
 }

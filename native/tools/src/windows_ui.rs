@@ -18,7 +18,10 @@ use windows::{
         Graphics::{Dwm::*, Gdi::*},
         System::{Com::*, DataExchange::*, LibraryLoader::*, Memory::*},
         UI::{
-            Controls::{RichEdit::EM_PASTESPECIAL, EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL},
+            Controls::{
+                RichEdit::EM_PASTESPECIAL, SetWindowTheme, EM_SETCUEBANNER, EM_SETLIMITTEXT,
+                EM_SETSEL, WM_MOUSELEAVE,
+            },
             HiDpi::*,
             Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
@@ -46,17 +49,173 @@ impl Mode {
 const CHANGED: u32 = WM_APP + 1;
 const FINISH: u32 = WM_APP + 2;
 const SELECT: u32 = WM_APP + 3;
+const THEME: u32 = WM_APP + 4;
 const INPUT_ID: usize = 11;
 const QUERY: usize = 1;
 const REFRESH: usize = 2;
 const SAVE: usize = 3;
-const HEIGHT: i32 = 58;
-const ROW: i32 = 51;
-const BG: COLORREF = COLORREF(0x0d0f10);
-const FG: COLORREF = COLORREF(0xe6edf0);
-const MUTED: COLORREF = COLORREF(0x8b959a);
-const SELECTED: COLORREF = COLORREF(0x292a2e);
-const ALERT: COLORREF = COLORREF(0x6169ff);
+const HEIGHT: i32 = 62;
+const ROW: i32 = 54;
+const FOLDERS: [&str; 3] = ["Заметки", "Задачи", "Идеи"];
+
+const fn rgb(value: u32) -> COLORREF {
+    COLORREF(value.swap_bytes() >> 8)
+}
+#[derive(Clone, Copy, Default)]
+struct Theme(bool);
+impl Theme {
+    fn tone(self, dark: u32, light: u32) -> COLORREF {
+        rgb(if self.0 { light } else { dark })
+    }
+    fn bg(self) -> COLORREF {
+        self.tone(0x1b1b1d, 0xf6f6f8)
+    }
+    fn fg(self) -> COLORREF {
+        self.tone(0xf6f5f2, 0x19191e)
+    }
+    fn muted(self) -> COLORREF {
+        self.tone(0xb8b8c0, 0x565762)
+    }
+    fn line(self) -> COLORREF {
+        self.tone(0x39393f, 0xdbdbe1)
+    }
+    fn accent(self) -> COLORREF {
+        self.tone(0x8bc4ff, 0x075eb9)
+    }
+    fn alert(self) -> COLORREF {
+        self.tone(0xff938d, 0xa91e32)
+    }
+    fn surface(self) -> COLORREF {
+        self.tone(0x2d2d31, 0xe6e6ec)
+    }
+    fn selected(self) -> COLORREF {
+        self.tone(0x233d5b, 0xdbeaff)
+    }
+    fn field(self) -> COLORREF {
+        self.tone(0x222225, 0xffffff)
+    }
+}
+
+// Existing RTF has an explicit cream foreground and an amber marker. Changing
+// the document's character formats to match the chrome would mutate the text
+// runs, undo state and data ultimately serialized by rich::save.
+const PAPER: COLORREF = rgb(0x1e1f23);
+const TOOL_HINT: [&str; 8] = [
+    "Полужирный · Ctrl+B",
+    "Курсив · Ctrl+I",
+    "Зачёркнутый текст",
+    "Выделить маркером",
+    "Маркированный список",
+    "Нумерованный список",
+    "Отметка задачи",
+    "Удалить заметку",
+];
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum SaveState {
+    #[default]
+    Blank,
+    Pending,
+    Saved,
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hover {
+    Folder(usize),
+    Tool(usize),
+    Result(usize),
+    Escape,
+}
+fn hit(note: bool, w: i32, count: usize, (x, y): (i32, i32)) -> Option<Hover> {
+    if x < 0 || x >= w || y < 0 {
+        return None;
+    }
+    if note {
+        if !(12..50).contains(&y) {
+            return None;
+        }
+        let left = w - 8 - 8 * 33;
+        if (8..left).contains(&x) {
+            let i = ((x - 8) / ((left - 8) / 3).max(1)) as usize;
+            return (i < FOLDERS.len()).then_some(Hover::Folder(i));
+        }
+        if (left..w - 8).contains(&x) {
+            return Some(Hover::Tool(((x - left) / 33) as usize));
+        }
+    } else if y >= HEIGHT {
+        let i = ((y - HEIGHT) / ROW) as usize;
+        if i < count && (8..w - 8).contains(&x) {
+            return Some(Hover::Result(i));
+        }
+    } else if (w - 61..w - 12).contains(&x) && (14..HEIGHT - 14).contains(&y) {
+        return Some(Hover::Escape);
+    }
+    None
+}
+
+fn command_icon(action: &Action) -> &'static str {
+    match action {
+        Action::Timer(_) => "\u{e823}",
+        Action::Reminder(_) => "\u{ea8f}",
+        Action::Copy(_) | Action::Convert(..) => "\u{e8ef}",
+        Action::Shell(..) => "\u{e756}",
+        Action::Url(_) => "\u{e774}",
+        Action::Launch(_) => "\u{e8a9}",
+        Action::City(_) => "\u{e753}",
+        Action::Paste(_) => "\u{e77f}",
+        Action::Hint => "\u{e946}",
+        Action::Main(id) => match id.as_str() {
+            "wifi" => "\u{e701}",
+            "bt" => "\u{e702}",
+            "theme" | "cap:color" => "\u{e790}",
+            "lock" => "\u{e72e}",
+            "sleep" | "shutdown" => "\u{e7e8}",
+            "restart" => "\u{e777}",
+            "tab1" => "\u{e77f}",
+            "tab2" => "\u{e8b7}",
+            "tab4" | "newnote" => "\u{e70b}",
+            "tab6" => "\u{e753}",
+            "cap:shot" => "\u{e722}",
+            "cap:ocr" => "\u{e8d2}",
+            "cap:qr" => "\u{e71e}",
+            "cap:record" => "\u{e714}",
+            _ => "\u{e713}",
+        },
+    }
+}
+
+// Read only the current selection. Never reformat the text to style the toolbar.
+unsafe fn note_styles(edit: HWND) -> [bool; 6] {
+    use windows::Win32::UI::Controls::RichEdit::*;
+    let mut chars = CHARFORMAT2W::default();
+    chars.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+    SendMessageW(
+        edit,
+        EM_GETCHARFORMAT,
+        Some(WPARAM(SCF_SELECTION as usize)),
+        Some(LPARAM(std::ptr::from_mut(&mut chars) as isize)),
+    );
+    let mut para = PARAFORMAT::default();
+    para.cbSize = size_of::<PARAFORMAT>() as u32;
+    SendMessageW(
+        edit,
+        EM_GETPARAFORMAT,
+        Some(WPARAM(0)),
+        Some(LPARAM(std::ptr::from_mut(&mut para) as isize)),
+    );
+    let active =
+        |mask: CFM_MASK| chars.Base.dwMask.0 & mask.0 != 0 && chars.Base.dwEffects.0 & mask.0 != 0;
+    let numbering = para.dwMask.0 & PFM_NUMBERING.0 != 0;
+    [
+        active(CFM_BOLD),
+        active(CFM_ITALIC),
+        active(CFM_STRIKEOUT),
+        chars.Base.dwMask.0 & CFM_BACKCOLOR.0 != 0 && !active(CFM_BACKCOLOR),
+        numbering && para.wNumbering == PFN_BULLET,
+        numbering && para.wNumbering == PFN_ARABIC,
+    ]
+}
 
 fn ours(raw: isize) -> bool {
     let h = HWND(raw as _);
@@ -82,6 +241,13 @@ pub(super) fn focus(raw: isize) {
         let _ = SetForegroundWindow(h);
     }
 }
+pub(super) fn refresh_theme(raw: isize) {
+    if ours(raw) {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(raw as _)), THEME, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 pub(super) fn close(raw: isize) {
     if !ours(raw) {
         return;
@@ -95,12 +261,17 @@ pub(super) fn close(raw: isize) {
 struct View {
     scale: f32,
     width: i32,
+    height: i32,
+    theme: Theme,
+    hover: Option<Hover>,
+    save: SaveState,
     rows: Vec<Row>,
     selected: usize,
     confirm: Option<(usize, bool)>,
     note: bool,
     folder: String,
-    fonts: [HFONT; 3],
+    fonts: [HFONT; 5],
+    styles: [bool; 6],
 }
 thread_local! {static VIEW:RefCell<View>=RefCell::new(View::default());}
 
@@ -118,17 +289,31 @@ impl View {
         }
     }
     unsafe fn paint(&self, dc: HDC, area: &RECT) {
+        let state = SaveDC(dc);
         let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        SelectObject(dc, GetStockObject(DC_BRUSH));
         let fill = |r: &RECT, bg: COLORREF| {
             SetDCBrushColor(dc, bg);
             FillRect(dc, r, brush);
         };
-        fill(area, BG);
+        let round = |r: RECT, radius: i32, color| {
+            SetDCBrushColor(dc, color);
+            let d = px(2 * radius, self.scale);
+            let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, d, d);
+        };
+        let t = self.theme;
+        fill(area, t.bg());
         SetBkMode(dc, TRANSPARENT);
         let label = |s: &str, mut r: RECT, font: usize, color: COLORREF, center: bool| {
             let prev = SelectObject(dc, self.fonts[font].into());
             SetTextColor(dc, color);
-            let mut buf = s.encode_utf16().take(500).collect::<Vec<_>>();
+            let mut buf = s
+                .chars()
+                .take(500)
+                .collect::<String>()
+                .encode_utf16()
+                .collect::<Vec<_>>();
             let align = if center { DT_CENTER } else { DT_LEFT };
             DrawTextW(
                 dc,
@@ -139,70 +324,186 @@ impl View {
             SelectObject(dc, prev);
         };
         let w = self.width;
-        fill(&self.rect(0, HEIGHT - 1, w, 1), SELECTED);
+        let mut line = self.rect(0, HEIGHT - 1, w, 1);
+        line.top = line.bottom - 1;
         if self.note {
-            let folders = ["Заметки", "Задачи", "Идеи"];
             let space = (w - 8 * 33 - 16) / 3;
-            for (i, f) in folders.iter().enumerate() {
+            round(self.rect(10, 14, space * 3 - 5, 34), 10, t.surface());
+            for (i, &folder) in FOLDERS.iter().enumerate() {
                 let x = 8 + i as i32 * space;
-                let active = *f == self.folder;
+                let active = folder == self.folder;
+                let hover = self.hover == Some(Hover::Folder(i));
+                let b = self.rect(x + 4, 17, space - 8, 28);
+                if active || hover {
+                    round(
+                        b,
+                        8,
+                        if active {
+                            t.tone(0x515156, 0xffffff)
+                        } else {
+                            t.tone(0x404044, 0xf4f4f7)
+                        },
+                    );
+                }
                 label(
-                    f,
-                    self.rect(x, 6, space - 4, 44),
+                    folder,
+                    b,
                     2,
-                    if active { FG } else { MUTED },
+                    if active || hover { t.fg() } else { t.muted() },
                     true,
                 );
-                if active {
-                    fill(&self.rect(x + 4, 48, space - 12, 2), FG);
-                }
             }
-            for (i, name) in ["B", "I", "S̶", "A", "•", "1.", "☑", "×"].iter().enumerate() {
+            let tools = [
+                ("\u{e8dd}", 4),
+                ("\u{e8db}", 4),
+                ("S", 1),
+                ("A", 1),
+                ("\u{e8fd}", 4),
+                ("1.", 1),
+                ("\u{e73a}", 4),
+                ("\u{e74d}", 4),
+            ];
+            for (i, &(glyph, font)) in tools.iter().enumerate() {
                 let x = w - 8 - (8 - i as i32) * 33;
-                if i == 3 {
-                    fill(&self.rect(x + 3, 16, 24, 24), COLORREF(0x12507d));
+                let b = self.rect(x + 2, 16, 29, 30);
+                let active = self.styles.get(i).copied().unwrap_or(false);
+                let hover = self.hover == Some(Hover::Tool(i));
+                if active || hover {
+                    round(
+                        b,
+                        8,
+                        if i == 7 {
+                            t.tone(0x48282c, 0xffe6e9)
+                        } else if active {
+                            t.selected()
+                        } else {
+                            t.surface()
+                        },
+                    );
                 }
-                label(
-                    name,
-                    self.rect(x, 6, 30, 44),
-                    1,
-                    if i == 7 { ALERT } else { FG },
-                    true,
-                );
+                let ink = if i == 7 {
+                    t.alert()
+                } else if active {
+                    t.accent()
+                } else {
+                    t.fg()
+                };
+                label(glyph, b, font, ink, true);
+                if i == 2 {
+                    fill(&self.rect(x + 10, 31, 13, 1), ink);
+                }
+                if i == 3 {
+                    round(self.rect(x + 10, 40, 13, 3), 1, t.tone(0xffce62, 0xda930a));
+                }
+                if i == 7 {
+                    fill(&self.rect(x - 1, 21, 1, 20), t.line());
+                }
             }
+            round(
+                self.rect(10, HEIGHT, w - 20, self.height - HEIGHT - 36),
+                12,
+                PAPER,
+            );
+            let footer_y = self.height - 36;
+            let (hint, ink) = match self.hover {
+                Some(Hover::Tool(i)) => (TOOL_HINT[i], if i == 7 { t.alert() } else { t.fg() }),
+                Some(Hover::Folder(_)) => ("Переместить в раздел", t.fg()),
+                _ => match self.save {
+                    SaveState::Pending => ("Сохранение…", t.muted()),
+                    SaveState::Saved => ("Сохранено", t.muted()),
+                    SaveState::Failed => ("Ошибка сохранения", t.alert()),
+                    SaveState::Blank => ("Автосохранение", t.muted()),
+                },
+            };
+            label(hint, self.rect(19, footer_y, w - 162, 36), 2, ink, false);
+            label(
+                "Ctrl+S   Сохранить",
+                self.rect(w - 144, footer_y, 132, 36),
+                2,
+                t.muted(),
+                true,
+            );
         } else {
-            label("⌕", self.rect(10, 4, 36, HEIGHT - 8), 0, MUTED, true);
+            // The input itself is a native single-line edit. Let its field
+            // and the surrounding rounded surface share one fill colour.
+            round(self.rect(8, 8, w - 16, HEIGHT - 16), 11, t.field());
+            label("\u{e721}", self.rect(13, 0, 34, HEIGHT), 3, t.muted(), true);
+            let esc = self.rect(w - 55, 19, 37, 24);
+            round(
+                esc,
+                6,
+                if self.hover == Some(Hover::Escape) {
+                    t.selected()
+                } else {
+                    t.surface()
+                },
+            );
+            label("Esc", esc, 2, t.muted(), true);
+            if !self.rows.is_empty() {
+                line.left = px(18, self.scale);
+                line.right = px(w - 18, self.scale);
+                fill(&line, t.line());
+            }
             for (i, row) in self.rows.iter().enumerate() {
                 let y = HEIGHT + i as i32 * ROW;
-                if i == self.selected {
-                    fill(&self.rect(8, y, w - 16, ROW), SELECTED);
-                    fill(&self.rect(8, y, 2, ROW), FG);
-                }
-                let glyph = match row.action {
-                    Action::Timer(_) | Action::Reminder(_) => "◷",
-                    Action::Copy(_) => "=",
-                    Action::Shell(..) => ">",
-                    Action::Url(_) => "↗",
-                    Action::Launch(_) => "▣",
-                    Action::City(_) => "☁",
-                    _ => "·",
-                };
-                label(glyph, self.rect(14, y, 32, ROW), 1, MUTED, true);
-                label(&row.title, self.rect(52, y + 4, w - 74, 23), 1, FG, false);
-                let confirmed = self.confirm.is_some_and(|(idx, _)| idx == i);
-                label(
-                    if confirmed {
-                        "Подтвердите повторным Enter"
+                let current = self.selected == i;
+                let hover = self.hover == Some(Hover::Result(i));
+                let confirm = self.confirm.filter(|(idx, _)| *idx == i);
+                let needs_enter =
+                    current && !matches!(row.action, Action::Hint | Action::Convert(..));
+                if current || hover {
+                    let shade = if confirm.is_some() {
+                        t.tone(0x41292c, 0xffe6e8)
+                    } else if current {
+                        t.selected()
                     } else {
-                        &row.hint
+                        t.surface()
+                    };
+                    round(self.rect(8, y + 3, w - 16, ROW - 5), 11, shade);
+                }
+                let tone = if confirm.is_some() {
+                    t.alert()
+                } else if current {
+                    t.accent()
+                } else {
+                    t.muted()
+                };
+                let tile = self.rect(18, y + 11, 32, 32);
+                round(
+                    tile,
+                    9,
+                    if current || hover {
+                        t.field()
+                    } else {
+                        t.surface()
                     },
-                    self.rect(52, y + 27, w - 74, 19),
+                );
+                label(command_icon(&row.action), tile, 3, tone, true);
+                let room = w - if needs_enter { 132 } else { 86 };
+                let title = self.rect(62, y + 6, room, 23);
+                label(&row.title, title, 1, t.fg(), false);
+                let hint = match confirm {
+                    Some((_, true)) => "Для подтверждения снова нажмите Ctrl+Shift+Enter",
+                    Some(_) => "Для подтверждения снова нажмите Enter",
+                    None => &row.hint,
+                };
+                label(
+                    hint,
+                    self.rect(62, y + 28, room, 19),
                     2,
-                    if confirmed { ALERT } else { MUTED },
+                    if confirm.is_some() {
+                        t.alert()
+                    } else {
+                        t.muted()
+                    },
                     false,
                 );
+                if needs_enter {
+                    label("Enter", self.rect(w - 66, y, 48, ROW), 2, tone, true);
+                }
             }
         }
+        let _ = RestoreDC(dc, state);
     }
 }
 
@@ -215,11 +516,42 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         WM_ACTIVATE if w.0 & 0xffff == 0 && !VIEW.with(|v| v.borrow().note) => post(FINISH),
         WM_COMMAND if w.0 & 0xffff == INPUT_ID && w.0 >> 16 == EN_CHANGE as usize => post(CHANGED),
         WM_LBUTTONUP => post(SELECT),
+        WM_MOUSEMOVE | WM_MOUSELEAVE => {
+            let (changed, watch) = VIEW.with(|v| {
+                let mut v = v.borrow_mut();
+                let next = if m == WM_MOUSEMOVE && v.scale > 0. {
+                    let x = (l.0 as i16 as f32 / v.scale).floor() as i32;
+                    let y = ((l.0 >> 16) as i16 as f32 / v.scale).floor() as i32;
+                    hit(v.note, v.width, v.rows.len(), (x, y))
+                } else {
+                    None
+                };
+                let old = v.hover;
+                v.hover = next;
+                (old != next, old.is_none() && next.is_some())
+            });
+            if watch {
+                let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: h,
+                    dwHoverTime: 0,
+                });
+            }
+            if changed {
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
         WM_CTLCOLOREDIT => {
             let dc = HDC(w.0 as _);
-            SetTextColor(dc, FG);
-            SetBkColor(dc, BG);
-            SetDCBrushColor(dc, BG);
+            let (note, theme) = VIEW.with(|v| {
+                let v = v.borrow();
+                (v.note, v.theme)
+            });
+            let bg = if note { PAPER } else { theme.field() };
+            SetTextColor(dc, if note { rgb(0xf0ede6) } else { theme.fg() });
+            SetBkColor(dc, bg);
+            SetDCBrushColor(dc, bg);
             return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
         }
         WM_ERASEBKGND => return LRESULT(1),
@@ -233,6 +565,39 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         _ => return DefWindowProcW(h, m, w, l),
     }
     LRESULT(0)
+}
+
+unsafe fn apply_theme(h: HWND, edit: HWND, note: bool, theme: Theme) {
+    VIEW.with(|v| v.borrow_mut().theme = theme);
+    let set = |attribute, value: u32| {
+        let _ = DwmSetWindowAttribute(
+            h,
+            attribute,
+            (&value as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
+    };
+    set(DWMWA_USE_IMMERSIVE_DARK_MODE, (!theme.0) as u32);
+    set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
+    set(DWMWA_CAPTION_COLOR, theme.bg().0);
+    set(DWMWA_TEXT_COLOR, theme.fg().0);
+    set(DWMWA_BORDER_COLOR, theme.line().0);
+    let control_theme = if theme.0 && !note {
+        w!("Explorer")
+    } else {
+        w!("DarkMode_Explorer")
+    };
+    let _ = SetWindowTheme(edit, control_theme, None);
+    if note {
+        SendMessageW(
+            edit,
+            windows::Win32::UI::Controls::RichEdit::EM_SETBKGNDCOLOR,
+            Some(WPARAM(0)),
+            Some(LPARAM(PAPER.0 as isize)),
+        );
+    }
+    let _ = InvalidateRect(Some(h), None, false);
+    let _ = InvalidateRect(Some(edit), None, true);
 }
 
 struct Window(HWND);
@@ -272,6 +637,8 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: instance,
+            hIcon: LoadIconW(Some(instance), windows::core::PCWSTR(1 as *const u16))
+                .unwrap_or_default(),
             lpszClassName: class,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
@@ -326,7 +693,7 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
     let title = if note {
         w!("Заметка — DynamicIsland")
     } else {
-        w!("DynamicIsland — командная строка")
+        w!("Быстрые команды — DynamicIsland")
     };
     let style = if note {
         WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
@@ -348,16 +715,10 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
         None,
     )?);
     let h = holder.0;
-    let _ = DwmSetWindowAttribute(
-        h,
-        DWMWA_USE_IMMERSIVE_DARK_MODE,
-        (&1i32 as *const i32).cast(),
-        4,
-    );
     let mut client = RECT::default();
     GetClientRect(h, &mut client)?;
     let logical_width = (client.right as f32 / scale).round() as i32;
-    let font = |sz, weight| {
+    let font = |sz, weight, face| {
         CreateFontW(
             -p(sz),
             0,
@@ -372,14 +733,31 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
             CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY,
             0,
-            w!("Rubik"),
+            face,
         )
     };
-    let fonts = [font(20, 400), font(15, 600), font(12, 400)];
+    let fonts = [
+        font(20, 400, w!("Rubik")),
+        font(15, 600, w!("Rubik")),
+        font(12, 400, w!("Rubik")),
+        font(18, 400, w!("Segoe MDL2 Assets")),
+        font(15, 400, w!("Segoe MDL2 Assets")),
+    ];
+    let search_height = {
+        let dc = GetDC(Some(h));
+        let old = SelectObject(dc, fonts[0].into());
+        let mut metrics = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(dc, &mut metrics);
+        SelectObject(dc, old);
+        ReleaseDC(Some(h), dc);
+        metrics.tmHeight.max(p(22)).min(p(HEIGHT - 12))
+    };
     VIEW.with(|v| {
         v.replace(View {
             note,
             width: logical_width,
+            height: (client.bottom as f32 / scale).round() as i32,
+            theme: Theme(tool.0.light.load(Ordering::Acquire)),
             scale,
             fonts,
             ..Default::default()
@@ -397,12 +775,16 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
         w!(""),
         WS_VISIBLE | WS_CHILD | flags,
         p(if note { 22 } else { 52 }),
-        p(if note { HEIGHT + 18 } else { 16 }),
-        client.right - p(if note { 44 } else { 72 }),
         if note {
-            client.bottom - p(HEIGHT + 35)
+            p(HEIGHT + 13)
         } else {
-            p(31)
+            (p(HEIGHT) - search_height) / 2
+        },
+        client.right - p(if note { 44 } else { 118 }),
+        if note {
+            client.bottom - p(HEIGHT + 63)
+        } else {
+            search_height + 1
         },
         Some(h),
         Some(HMENU(INPUT_ID as _)),
@@ -417,7 +799,12 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
                 tool.emit(Event::Toast(e));
                 return Ok(());
             }
-            VIEW.with(|v| v.borrow_mut().folder = doc.folder.clone());
+            let styles = note_styles(edit);
+            VIEW.with(|v| {
+                let mut view = v.borrow_mut();
+                view.folder = doc.folder.clone();
+                view.styles = styles;
+            });
             tool.0
                 .editors
                 .lock()
@@ -429,7 +816,7 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
             send(
                 EM_SETCUEBANNER,
                 1,
-                w!("Программа, файл, расчёт, таймер…").0 as isize,
+                w!("Найти приложение, файл или команду…").0 as isize,
             );
             SetWindowTextW(edit, &HSTRING::from(prefill))?;
             send(EM_SETSEL, prefill.encode_utf16().count(), -1);
@@ -437,6 +824,7 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
             resize(h, scale, width, 0);
         }
     }
+    apply_theme(h, edit, note, Theme(tool.0.light.load(Ordering::Acquire)));
     let _ = ShowWindow(h, SW_SHOW);
     let _ = SetForegroundWindow(h);
     let _ = SetFocus(Some(edit));
@@ -453,8 +841,22 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
     let invalidate = || {
         let _ = InvalidateRect(Some(h), None, false);
     };
+    let saved = |state: SaveState| {
+        if VIEW.with(|v| {
+            let mut v = v.borrow_mut();
+            let old = v.save;
+            v.save = state;
+            old != state
+        }) {
+            invalidate();
+        }
+    };
     let mut execute = None;
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+        if msg.hwnd == h && msg.message == THEME {
+            apply_theme(h, edit, note, Theme(tool.0.light.load(Ordering::Acquire)));
+            continue;
+        }
         let key = if msg.message == WM_KEYDOWN {
             msg.wParam.0
         } else {
@@ -496,25 +898,30 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
                                     .iter()
                                     .any(|d| d.id == doc.id)
                             {
-                                tool.write_note(doc, false)
+                                tool.write_note(doc, false).map(|_| SaveState::Saved)
                             } else {
-                                Ok(())
+                                Ok(SaveState::Blank)
                             }
                         });
-                        if let Err(e) = result {
-                            if !close {
-                                let _ = MessageBoxW(
-                                    Some(h),
-                                    &HSTRING::from(e),
-                                    w!("Заметка не сохранена"),
-                                    MB_ICONERROR | MB_OK,
-                                );
-                            } else if discard(h, edit, &e) {
-                                break;
+                        let state = match result {
+                            Ok(state) => state,
+                            Err(e) => {
+                                saved(SaveState::Failed);
+                                if !close {
+                                    let _ = MessageBoxW(
+                                        Some(h),
+                                        &HSTRING::from(e),
+                                        w!("Заметка не сохранена"),
+                                        MB_ICONERROR | MB_OK,
+                                    );
+                                } else if discard(h, edit, &e) {
+                                    break;
+                                }
+                                continue;
                             }
-                            continue;
-                        }
+                        };
                         dirty = false;
+                        saved(state);
                         send(windows::Win32::UI::Controls::EM_SETMODIFY, 0, 0);
                     }
                     if close {
@@ -533,19 +940,15 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
                 }
                 if let Some((x, y)) = point {
                     handled = true;
-                    if (0..HEIGHT).contains(&y) {
-                        let left = logical_width - 8 - 8 * 33;
-                        if (8..left).contains(&x) {
-                            let idx = (x - 8) / ((left - 8) / 3).max(1);
-                            if let Some(f) = ["Заметки", "Задачи", "Идеи"].get(idx as usize)
-                            {
+                    if let Some(hit) = hit(true, logical_width, 0, (x, y)) {
+                        if let Hover::Folder(idx) = hit {
+                            if let Some(f) = FOLDERS.get(idx).filter(|&&name| name != doc.folder) {
                                 doc.folder = f.to_string();
                                 VIEW.with(|v| v.borrow_mut().folder = doc.folder.clone());
                                 changed = true;
                                 invalidate();
                             }
-                        } else if x >= left {
-                            let idx = (x - left) / 33;
+                        } else if let Hover::Tool(idx) = hit {
                             if idx == 7 {
                                 if MessageBoxW(
                                     Some(h),
@@ -567,7 +970,7 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
                                     }
                                 }
                             } else if idx < 7 {
-                                rich::format(edit, idx as usize);
+                                rich::format(edit, idx);
                                 changed = true;
                             }
                         }
@@ -576,11 +979,14 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
                 }
                 if changed {
                     dirty = true;
+                    saved(SaveState::Pending);
                     SetTimer(Some(h), SAVE, 700, None);
                 }
             }
             Mode::Command { clips, search, .. } => {
-                if close {
+                if close
+                    || point.is_some_and(|p| hit(false, logical_width, 0, p) == Some(Hover::Escape))
+                {
                     break;
                 }
                 if msg.message == CHANGED {
@@ -719,14 +1125,11 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
                     }
                     execute = VIEW.with(|v| {
                         let mut v = v.borrow_mut();
-                        if let Some((_, y)) = point {
-                            if y < HEIGHT {
+                        if let Some(pos) = point {
+                            let Some(Hover::Result(idx)) = hit(false, v.width, v.rows.len(), pos)
+                            else {
                                 return None;
-                            }
-                            let idx = ((y - HEIGHT) / ROW) as usize;
-                            if idx >= v.rows.len() {
-                                return None;
-                            }
+                            };
                             v.selected = idx;
                         }
                         let row = v.rows.get(v.selected)?.clone();
@@ -752,7 +1155,20 @@ unsafe fn window(tool: Tools, mut mode: Mode) -> windows::core::Result<()> {
             DispatchMessageW(&msg);
             if note && msg.hwnd == edit && msg.message == WM_LBUTTONUP && rich::task(edit, false) {
                 dirty = true;
+                saved(SaveState::Pending);
                 SetTimer(Some(h), SAVE, 700, None);
+            }
+        }
+        if note && matches!(msg.message, WM_KEYUP | WM_LBUTTONUP | SELECT | CHANGED) {
+            let styles = note_styles(edit);
+            let updated = VIEW.with(|v| {
+                let mut v = v.borrow_mut();
+                let changed = v.styles != styles;
+                v.styles = styles;
+                changed
+            });
+            if updated {
+                invalidate();
             }
         }
     }
@@ -831,9 +1247,86 @@ unsafe fn resize(h: HWND, scale: f32, width: i32, count: usize) {
         height,
         SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
     );
-    let r = px(20, scale);
+    let r = px(30, scale);
     let region = CreateRoundRectRgn(0, 0, w + 1, height + 1, r, r);
     if !region.is_invalid() && SetWindowRgn(h, Some(region), true) == 0 {
         let _ = DeleteObject(region.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn toolbar_hit_areas_match_painted_controls() {
+        for width in [532, 544, 560] {
+            for i in 0..8 {
+                let x = width - 8 - (8 - i) * 33 + 16;
+                assert_eq!(hit(true, width, 0, (x, 31)), Some(Hover::Tool(i as usize)));
+                assert_eq!(hit(true, width, 0, (x, 5)), None);
+            }
+            for i in 0..3 {
+                let x = 8 + (width - 8 * 33 - 16) / 3 * i + 20;
+                assert_eq!(
+                    hit(true, width, 0, (x, 30)),
+                    Some(Hover::Folder(i as usize))
+                );
+            }
+            assert_eq!(hit(true, width, 0, (width - 2, 31)), None);
+            assert_eq!(hit(true, width, 0, (30, HEIGHT + 6)), None);
+        }
+    }
+
+    #[test]
+    fn command_clicks_distinguish_results_and_gutters() {
+        assert_eq!(hit(false, 624, 0, (590, 31)), Some(Hover::Escape));
+        assert_eq!(hit(false, 624, 0, (210, 31)), None);
+        for i in 0..9 {
+            assert_eq!(
+                hit(false, 624, 9, (100, HEIGHT + i * ROW + 5)),
+                Some(Hover::Result(i as usize))
+            );
+        }
+        assert_eq!(hit(false, 624, 9, (40, HEIGHT + 9 * ROW)), None);
+        assert_eq!(hit(false, 624, 9, (4, HEIGHT + 40)), None);
+    }
+
+    fn contrast(fg: COLORREF, bg: COLORREF) -> f32 {
+        let luminance = |v: COLORREF| {
+            let channel = |shift: u32| {
+                let s = ((v.0 >> shift) & 255) as f32 / 255.;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(0) + 0.7152 * channel(8) + 0.0722 * channel(16)
+        };
+        let a = luminance(fg);
+        let b = luminance(bg);
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+    #[test]
+    fn both_themes_keep_readable_text() {
+        for t in [Theme(false), Theme(true)] {
+            for (fg, bg) in [
+                (t.fg(), t.field()),
+                (t.muted(), t.bg()),
+                (t.muted(), t.selected()),
+                (t.accent(), t.selected()),
+                (t.alert(), t.bg()),
+                (t.muted(), t.surface()),
+                (rgb(0xf0ede6), PAPER),
+            ] {
+                assert!(
+                    contrast(fg, bg) >= 4.5,
+                    "{:?} {:?} {}",
+                    fg,
+                    bg,
+                    contrast(fg, bg)
+                );
+            }
+        }
     }
 }

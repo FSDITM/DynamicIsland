@@ -155,6 +155,18 @@ pub fn interval(active: bool, moving_lyrics: bool, music: bool) -> u32 {
     }
 }
 #[test]
+fn player_size_matches_the_full_settings_range() {
+    let mut cfg = crate::config::defaults();
+    let (min, max, step) = crate::config::range("expandedHeight").unwrap();
+    let mut h = min;
+    while h <= max {
+        cfg["expandedHeight"] = serde_json::json!(h);
+        assert_eq!(Mode::Player.size(&cfg, (185., 38.)).1, h);
+        h += step;
+    }
+}
+
+#[test]
 fn settles() {
     let mut cfg = crate::config::defaults();
     for speed in [0.3, 1., 3.] {

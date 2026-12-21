@@ -1,3 +1,4 @@
+mod tray;
 use crate::{config::Options, gpu::Rect};
 use serde_json::Value;
 use std::{cell::RefCell, collections::VecDeque, mem::size_of};
@@ -14,6 +15,10 @@ use windows::{
 pub const WAKE: u32 = WM_APP + 10;
 pub const TRAY: u32 = WM_APP + 11;
 pub const SETTINGS: u32 = WM_APP + 12;
+pub const OPEN_PREFS: u32 = WM_APP + 13;
+const WINDOW_CLASS: PCWSTR = w!("DynamicIsland.Rust");
+const ICON_ID: u32 = 1;
+const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 pub const KEYS: [&str; 10] = [
     "hotkey",
     "hotkeyCommandBar",
@@ -38,9 +43,10 @@ pub const OPS: [&str; 10] = [
     "pass",
     "style",
 ];
-pub const MENU: [(&str, &str); 11] = [
+pub const MENU: [(&str, &str); 12] = [
     ("Настройки", "settings"),
-    ("Командная строка", "command"),
+    ("Открыть остров", "tab0"),
+    ("Быстрые команды", "command"),
     ("Показать / скрыть", "hide"),
     ("Снимок области", "cap:shot"),
     ("Запись экрана", "cap:record"),
@@ -62,6 +68,27 @@ impl Instance {
                 Ok(None)
             } else {
                 Ok(Some(Self(mutex)))
+            }
+        }
+    }
+
+    /// Другой процесс уже владеет мьютексом. При двух быстрых запусках
+    /// окно первого процесса может быть ещё не создано.
+    pub fn open_settings() -> Result<()> {
+        let started = std::time::Instant::now();
+        loop {
+            match unsafe { FindWindowW(WINDOW_CLASS, None) } {
+                Ok(hwnd) => unsafe {
+                    let mut pid = 0;
+                    if GetWindowThreadProcessId(hwnd, Some(&mut pid)) != 0 && pid != 0 {
+                        // Запуск из Пуска даёт право активировать окно только
+                        // новому процессу. Передаём это право владельцу окна.
+                        let _ = AllowSetForegroundWindow(pid);
+                    }
+                    return PostMessageW(Some(hwnd), OPEN_PREFS, WPARAM(0), LPARAM(0));
+                },
+                Err(e) if started.elapsed().as_secs() >= 2 => return Err(e),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(32)),
             }
         }
     }
@@ -124,7 +151,10 @@ const VOLUME_KEYS: [(i32, VIRTUAL_KEY, &str, f32); 3] = [
 ];
 
 pub fn volume_key(id: usize) -> Option<(&'static str, f32)> {
-    VOLUME_KEYS.iter().find(|k| k.0 as usize == id).map(|k| (k.2, k.3))
+    VOLUME_KEYS
+        .iter()
+        .find(|k| k.0 as usize == id)
+        .map(|k| (k.2, k.3))
 }
 
 #[test]
@@ -145,7 +175,11 @@ fn register_volume_keys(hwnd: HWND, enabled: bool) -> bool {
         clear();
         if enabled {
             for (id, key, ..) in VOLUME_KEYS {
-                let flags = if key == VK_VOLUME_MUTE { MOD_NOREPEAT } else { HOT_KEY_MODIFIERS(0) };
+                let flags = if key == VK_VOLUME_MUTE {
+                    MOD_NOREPEAT
+                } else {
+                    HOT_KEY_MODIFIERS(0)
+                };
                 if RegisterHotKey(Some(hwnd), id, flags, key.0 as u32).is_err() {
                     clear();
                     return false;
@@ -156,11 +190,22 @@ fn register_volume_keys(hwnd: HWND, enabled: bool) -> bool {
     }
 }
 
-pub fn register(hwnd: HWND, cfg: &Value) -> Vec<String> {
+/// Если двум действиям назначено одно сочетание, Windows регистрирует
+/// первое. Подсказка исчезает только у команды, получившей отказ.
+pub fn key_hint<'a>(cfg: &'a Value, index: usize, unavailable: &[usize]) -> &'a str {
+    if unavailable.contains(&index) {
+        ""
+    } else {
+        cfg.str(KEYS[index])
+    }
+}
+
+pub fn register(hwnd: HWND, cfg: &Value) -> (Vec<usize>, Vec<String>) {
     unsafe {
         for i in 0..KEYS.len() {
             let _ = UnregisterHotKey(Some(hwnd), 100 + i as i32);
         }
+        let mut unavailable = vec![];
         let mut errors = vec![];
         if !register_volume_keys(hwnd, cfg.on("volumeKeys")) {
             errors.push("кнопки громкости".into());
@@ -171,10 +216,11 @@ pub fn register(hwnd: HWND, cfg: &Value) -> Vec<String> {
                 && !parse_key(text)
                     .is_some_and(|(m, k)| RegisterHotKey(Some(hwnd), 100 + i as i32, m, k).is_ok())
             {
+                unavailable.push(i);
                 errors.push(text.to_string())
             }
         }
-        errors
+        (unavailable, errors)
     }
 }
 #[derive(Default, Clone, Copy)]
@@ -300,6 +346,8 @@ pub fn input() -> Option<Input> {
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
+        WM_MEASUREITEM if w.0 == 0 && l.0 != 0 => return tray::measure(l),
+        WM_DRAWITEM if w.0 == 0 && l.0 != 0 => return tray::draw(l),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => return LRESULT(1),
         // Выход из системы: вернуть баннеры уведомлений, пока процесс ещё жив.
@@ -309,8 +357,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             QUEUE.with(|q| q.borrow_mut().push_back((h, m, w.0, l.0)));
             return LRESULT(0);
         }
-        WM_CAPTURECHANGED | WM_CANCELMODE | WM_HOTKEY | WM_CLIPBOARDUPDATE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_LBUTTONDOWN
-        | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_CLOSE | WAKE | TRAY => {
+        WM_CAPTURECHANGED | WM_CANCELMODE | WM_HOTKEY | WM_CLIPBOARDUPDATE | WM_DISPLAYCHANGE
+        | WM_DPICHANGED | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEWHEEL
+        | WM_CLOSE | WAKE | TRAY | OPEN_PREFS => {
             QUEUE.with(|q| q.borrow_mut().push_back((h, m, w.0, l.0)));
             return LRESULT(0);
         }
@@ -324,6 +373,55 @@ pub fn post(addr: isize) {
         let _ = PostMessageW(Some(HWND(addr as _)), WAKE, WPARAM(0), LPARAM(0));
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MenuPoint {
+    Cursor,
+    Icon,
+    Screen(i32, i32),
+}
+
+/// В протоколе v4 Explorer присылает как отпускание кнопки, так и команду.
+/// Используем только команду, иначе закрытое меню тут же откроется снова.
+pub fn tray_point(w: usize, l: isize) -> Option<MenuPoint> {
+    let event = l as u32 & 0xFFFF;
+    match (l as u32 >> 16, event) {
+        (0, WM_LBUTTONUP | WM_RBUTTONUP) => Some(MenuPoint::Cursor),
+        (ICON_ID, NIN_KEYSELECT) => Some(MenuPoint::Icon),
+        (ICON_ID, NIN_SELECT | WM_CONTEXTMENU) => {
+            let x = w as i16 as i32;
+            let y = (w >> 16) as i16 as i32;
+            Some(if (x, y) == (-1, -1) {
+                MenuPoint::Icon
+            } else {
+                MenuPoint::Screen(x, y)
+            })
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn tray_handles_keyboard_and_monitors_left_of_primary_without_double_open() {
+    let v4 = |event| ((ICON_ID << 16) | event) as isize;
+    let pos = ((-123_i16 as u16 as usize) << 16) | (-940_i16 as u16 as usize);
+    for event in [WM_LBUTTONUP, WM_RBUTTONUP] {
+        assert_eq!(tray_point(1, event as isize), Some(MenuPoint::Cursor));
+        assert_eq!(tray_point(pos, v4(event)), None);
+    }
+    for event in [NIN_SELECT, WM_CONTEXTMENU] {
+        assert_eq!(
+            tray_point(pos, v4(event)),
+            Some(MenuPoint::Screen(-940, -123))
+        );
+    }
+    assert_eq!(
+        tray_point(usize::MAX, v4(WM_CONTEXTMENU)),
+        Some(MenuPoint::Icon)
+    );
+    assert_eq!(tray_point(pos, v4(NIN_KEYSELECT)), Some(MenuPoint::Icon));
+    assert_eq!(tray_point(pos, v4(WM_MOUSEMOVE)), None);
+}
+
 pub struct Window {
     pub hwnd: HWND,
     tray: NOTIFYICONDATAW,
@@ -334,7 +432,7 @@ impl Window {
     pub fn new() -> Result<Self> {
         unsafe {
             let inst = GetModuleHandleW(None)?;
-            let class = w!("DynamicIsland.Rust");
+            let class = WINDOW_CLASS;
             let icon = LoadIconW(Some(inst.into()), PCWSTR(1 as *const u16))
                 .or_else(|_| LoadIconW(None, IDI_APPLICATION))?;
             let wc = WNDCLASSW {
@@ -365,10 +463,13 @@ impl Window {
             let mut tray = NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
-                uID: 1,
-                uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
+                uID: ICON_ID,
+                uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP,
                 uCallbackMessage: TRAY,
                 hIcon: icon,
+                Anonymous: NOTIFYICONDATAW_0 {
+                    uVersion: NOTIFYICON_VERSION_4,
+                },
                 ..Default::default()
             };
             for (c, u) in tray.szTip.iter_mut().zip("DynamicIsland".encode_utf16()) {
@@ -387,8 +488,13 @@ impl Window {
     }
     pub fn add_icon(&self) -> bool {
         unsafe {
-            Shell_NotifyIconW(NIM_ADD, &self.tray).as_bool()
-                || Shell_NotifyIconW(NIM_MODIFY, &self.tray).as_bool()
+            let ready = Shell_NotifyIconW(NIM_ADD, &self.tray).as_bool()
+                || Shell_NotifyIconW(NIM_MODIFY, &self.tray).as_bool();
+            if ready {
+                // После перезапуска Проводника протокол нужно задать снова.
+                let _ = Shell_NotifyIconW(NIM_SETVERSION, &self.tray);
+            }
+            ready
         }
     }
     pub fn place(&mut self, s: &Stage, cfg: &Value) -> Result<()> {
@@ -456,7 +562,10 @@ impl Window {
                 })
                 .collect();
             let hash = pts.iter().fold(pts.len() as i32, |a, p| {
-                a.wrapping_mul(31).wrapping_add(p.x).wrapping_mul(17).wrapping_add(p.y)
+                a.wrapping_mul(31)
+                    .wrapping_add(p.x)
+                    .wrapping_mul(17)
+                    .wrapping_add(p.y)
             });
             let key = [hash, pts.len() as i32, 7, 7, 7];
             if self.region == Some(key) {
@@ -475,34 +584,36 @@ impl Window {
             Ok(())
         }
     }
-    pub fn menu(&self, cfg: &Value) -> Option<&'static str> {
+    pub fn menu(
+        &self,
+        cfg: &Value,
+        light: bool,
+        hidden: bool,
+        recording: bool,
+        unavailable: &[usize],
+        at: MenuPoint,
+    ) -> Option<&'static str> {
         unsafe {
-            let menu = CreatePopupMenu().ok()?;
-            for (i, (text, id)) in MENU.iter().enumerate() {
-                let flags = if *id == "startup" && cfg.on("runOnStartup") {
-                    MF_CHECKED
-                } else {
-                    MF_STRING
-                };
-                let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(*text));
-            }
-            let mut p = POINT::default();
-            let _ = GetCursorPos(&mut p);
-            // Без этого меню не закрывается кликом мимо.
-            let _ = SetForegroundWindow(self.hwnd);
-            let id = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                p.x,
-                p.y,
-                None,
-                self.hwnd,
-                None,
-            )
-            .0;
-            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
-            MENU.get((id - 1) as usize).map(|p| p.1)
+            let mut cursor = POINT::default();
+            GetCursorPos(&mut cursor).ok()?;
+            let point = match at {
+                MenuPoint::Cursor => cursor,
+                MenuPoint::Screen(x, y) => POINT { x, y },
+                MenuPoint::Icon => Shell_NotifyIconGetRect(&NOTIFYICONIDENTIFIER {
+                    cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+                    hWnd: self.hwnd,
+                    uID: ICON_ID,
+                    ..Default::default()
+                })
+                .ok()
+                .filter(|r| r.right > r.left && r.bottom > r.top)
+                .map(|r| POINT {
+                    x: (r.left + r.right) / 2,
+                    y: (r.top + r.bottom) / 2,
+                })
+                .unwrap_or(cursor),
+            };
+            tray::show(self.hwnd, cfg, light, hidden, recording, unavailable, point)
         }
     }
 }

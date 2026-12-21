@@ -2,7 +2,7 @@
 //! переходы состояний при передаче буфера между Direct2D и DXGI.
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use windows::{
     core::*,
@@ -170,38 +170,121 @@ pub struct Canvas {
     pub rt: ID2D1RenderTarget,
     brush: ID2D1SolidColorBrush,
     factory: IDWriteFactory,
-    fonts: Option<IDWriteFontCollection>,
     family: String,
     formats: HashMap<(u16, u8, u8), IDWriteTextFormat>,
+    fonts: Option<Rc<IslandFonts>>,
     pub alpha: f32,
-    /// Последняя обложка в видеопамяти: без этого она загружается каждый кадр.
-    image: RefCell<Option<(Arc<di_services::Image>, ID2D1Bitmap)>>,
+    // Кисти привязаны к текущей поверхности, сбрасываются вместе с Canvas.
+    rounded_image: RefCell<Option<(Arc<di_services::Image>, ID2D1BitmapBrush)>>,
+    light_wash: RefCell<Option<(u32, ID2D1RadialGradientBrush)>>,
+    sky_shade: RefCell<Option<ID2D1LinearGradientBrush>>,
+    gradients: RefCell<HashMap<(u32, u32), ID2D1LinearGradientBrush>>,
     /// Последняя измеренная строка: бегущий текст меряется каждый кадр.
     measured: RefCell<HashMap<(String, u32, bool), f32>>,
     /// Segoe Fluent Icons есть не на всех Windows 10.
     icons: &'static str,
 }
-fn rubik(factory: &IDWriteFactory) -> Result<IDWriteFontCollection> {
+
+// Регистрация переживает форматы текста и коллекцию, включая ранний выход
+// при ошибке сборки набора. Общая фабрика DirectWrite удерживает загрузчик
+// до явного вызова UnregisterFontFileLoader.
+struct FontRegistration {
+    factory: IDWriteFactory,
+    loader: IDWriteInMemoryFontFileLoader,
+}
+
+impl Drop for FontRegistration {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.factory.UnregisterFontFileLoader(&self.loader);
+        }
+    }
+}
+
+struct IslandFonts {
+    collection: IDWriteFontCollection,
+    _registration: FontRegistration,
+}
+
+fn rubik(factory: &IDWriteFactory) -> Result<Rc<IslandFonts>> {
+    thread_local! {
+        static CACHE: RefCell<Weak<IslandFonts>> = const { RefCell::new(Weak::new()) };
+    }
+    if let Some(fonts) = CACHE.with(|cache| cache.borrow().upgrade()) {
+        return Ok(fonts);
+    }
+    const FILES: [&[u8]; 3] = [
+        include_bytes!("../src/DynamicIsland.App/Resources/Fonts/Rubik-Regular.ttf"),
+        include_bytes!("../src/DynamicIsland.App/Resources/Fonts/Rubik-Medium.ttf"),
+        include_bytes!("../src/DynamicIsland.App/Resources/Fonts/Rubik-SemiBold.ttf"),
+    ];
     unsafe {
         let f: IDWriteFactory5 = factory.cast()?;
-        let b = f.CreateFontSetBuilder()?;
-        let root = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|p| p.join("Resources/Fonts")))
-            .unwrap_or_default();
-        let dir = if root.join("Rubik-Regular.ttf").is_file() {
-            root
-        } else {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/DynamicIsland.App/Resources/Fonts")
+        let loader = f.CreateInMemoryFontFileLoader()?;
+        factory.RegisterFontFileLoader(&loader)?;
+        let registration = FontRegistration {
+            factory: factory.clone(),
+            loader,
         };
-        for weight in ["Regular", "Medium", "SemiBold"] {
-            let path = dir.join(format!("Rubik-{weight}.ttf"));
-            b.AddFontFile(
-                &factory.CreateFontFileReference(&HSTRING::from(path.as_os_str()), None)?,
+        let builder = f.CreateFontSetBuilder()?;
+        for bytes in FILES {
+            let file = registration.loader.CreateInMemoryFontFileReference(
+                factory,
+                bytes.as_ptr().cast(),
+                bytes.len() as u32,
+                None,
             )?;
+            builder.AddFontFile(&file)?;
         }
-        f.CreateFontCollectionFromFontSet(&b.CreateFontSet()?)?
-            .cast()
+        let collection = f
+            .CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?
+            .cast()?;
+        let fonts = Rc::new(IslandFonts {
+            collection,
+            _registration: registration,
+        });
+        CACHE.with(|cache| cache.replace(Rc::downgrade(&fonts)));
+        Ok(fonts)
+    }
+}
+
+#[test]
+fn embedded_fonts_are_shared_and_released_with_the_last_canvas() -> Result<()> {
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        for _ in 0..2 {
+            let fonts = rubik(&factory)?;
+            let other = rubik(&factory)?;
+            assert!(Rc::ptr_eq(&fonts, &other));
+            let weak = Rc::downgrade(&fonts);
+            drop(fonts);
+            let (mut index, mut found) = (0, Default::default());
+            other
+                .collection
+                .FindFamilyName(w!("Rubik"), &mut index, &mut found)?;
+            assert!(found.as_bool());
+            let family = other.collection.GetFontFamily(index)?;
+            // DirectWrite также добавляет синтетические наклонные начертания.
+            assert_eq!(other._registration.loader.GetFileCount(), 3);
+            for weight in [
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            ] {
+                let font = family.GetFirstMatchingFont(
+                    weight,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                )?;
+                assert_eq!(font.GetWeight(), weight);
+                assert_eq!(font.GetSimulations(), DWRITE_FONT_SIMULATIONS_NONE);
+                assert!(font.HasCharacter('Я' as u32)?.as_bool());
+            }
+            drop(family);
+            drop(other);
+            assert!(weak.upgrade().is_none());
+        }
+        Ok(())
     }
 }
 impl Canvas {
@@ -230,7 +313,10 @@ impl Canvas {
                 family: family.to_owned(),
                 formats: HashMap::new(),
                 alpha: 1.,
-                image: RefCell::default(),
+                rounded_image: RefCell::default(),
+                light_wash: RefCell::default(),
+                sky_shade: RefCell::default(),
+                gradients: RefCell::default(),
                 measured: RefCell::default(),
                 icons,
             })
@@ -266,6 +352,101 @@ impl Canvas {
             }
         }
     }
+    /// Тот же знак, что на AppIcon.ico, без потери резкости при масштабировании.
+    pub fn mark(&self, x: f32, y: f32, side: f32) {
+        let scale = side / 40.;
+        let rounded = |dx, dy, w, h, rad, ink| {
+            self.round(
+                Rect(x + dx * scale, y + dy * scale, w * scale, h * scale),
+                rad * scale,
+                ink,
+                0.,
+            );
+        };
+        rounded(0., 0., 40., 40., 10., 0xff171512);
+        self.round(
+            Rect(x + 0.5, y + 0.5, side - 1., side - 1.),
+            9.5 * scale,
+            0x29ffffff,
+            0.9,
+        );
+        rounded(4., 14., 32., 12., 6., 0xfff4f1ea);
+        for (i, h) in [4., 7., 5.].into_iter().enumerate() {
+            rounded(
+                10. + 3.6 * i as f32,
+                20. - h / 2.,
+                1.65,
+                h,
+                0.82,
+                0xff171512,
+            );
+        }
+        rounded(26.5, 17.5, 5., 5., 2.5, 0xffff6b4c);
+    }
+    pub fn gradient(&self, r: Rect, radius: f32, top: u32, bottom: u32) {
+        if r.2 <= 0. || r.3 <= 0. {
+            return;
+        }
+        let mut cache = self.gradients.borrow_mut();
+        let start = windows_numerics::Vector2 { X: r.0, Y: r.1 };
+        let end = windows_numerics::Vector2 {
+            X: r.0,
+            Y: r.1 + r.3,
+        };
+        unsafe {
+            if cache.len() > 64 {
+                cache.clear();
+            }
+            if let std::collections::hash_map::Entry::Vacant(slot) = cache.entry((top, bottom)) {
+                let stop = |position, rgb: u32| {
+                    let [a, red, green, blue] = rgb.to_be_bytes();
+                    D2D1_GRADIENT_STOP {
+                        position,
+                        color: D2D1_COLOR_F {
+                            r: red as f32 / 255.,
+                            g: green as f32 / 255.,
+                            b: blue as f32 / 255.,
+                            a: a as f32 / 255.,
+                        },
+                    }
+                };
+                let brush = self
+                    .rt
+                    .CreateGradientStopCollection(
+                        &[stop(0., top), stop(1., bottom)],
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    )
+                    .and_then(|stops| {
+                        self.rt.CreateLinearGradientBrush(
+                            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                startPoint: start,
+                                endPoint: end,
+                            },
+                            None,
+                            &stops,
+                        )
+                    });
+                let Ok(brush) = brush else {
+                    return self.round(r, radius, top, 0.);
+                };
+                slot.insert(brush);
+            }
+            let brush = &cache[&(top, bottom)];
+            brush.SetStartPoint(start);
+            brush.SetEndPoint(end);
+            brush.SetOpacity(self.alpha);
+            self.rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: r.native(),
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                brush,
+            );
+        }
+    }
+
     pub fn clip(&self, r: Rect) {
         unsafe {
             self.rt
@@ -286,7 +467,7 @@ impl Canvas {
                     _ => "Rubik",
                 };
                 let collection = if family == "Rubik" {
-                    self.fonts.as_ref()
+                    self.fonts.as_ref().map(|f| &f.collection)
                 } else {
                     None
                 };
@@ -360,18 +541,204 @@ impl Canvas {
             );
         }
     }
-    pub fn image(&self, r: Rect, image: &Arc<di_services::Image>) {
-        let mut cache = self.image.borrow_mut();
-        // Arc в кэше держит картинку живой, поэтому адрес не может достаться другой.
-        if !cache.as_ref().is_some_and(|(i, _)| Arc::ptr_eq(i, image)) {
-            *cache = self
-                .upload(image.width, image.height, &image.bgra)
-                .map(|b| (image.clone(), b));
+    /// Обложка заполняет квадрат без растяжения. У панорамы сохраняем горизонт.
+    pub fn artwork(&self, r: Rect, radius: f32, src: &Arc<di_services::Image>, scenic: bool) {
+        self.draw_picture(r, radius, src, scenic, None, false);
+    }
+
+    /// The island and its backdrop share the Liquid outline, including the
+    /// small concave shoulders. Nothing square sticks out in the light theme.
+    pub fn panorama(
+        &self,
+        rect: Rect,
+        radius: f32,
+        src: &Arc<di_services::Image>,
+        outline: Option<&[(f32, f32)]>,
+    ) {
+        self.draw_picture(rect, radius, src, true, outline, true);
+    }
+
+    fn draw_picture(
+        &self,
+        r: Rect,
+        radius: f32,
+        src: &Arc<di_services::Image>,
+        scenic: bool,
+        outline: Option<&[(f32, f32)]>,
+        dashboard: bool,
+    ) {
+        if r.2 < 1. || r.3 < 1. {
+            return;
         }
-        if let Some((_, bitmap)) = cache.as_ref() {
-            self.draw_bitmap(r, bitmap)
+        let mut slot = self.rounded_image.borrow_mut();
+        if !slot.as_ref().is_some_and(|(img, _)| Arc::ptr_eq(img, src)) {
+            *slot = self
+                .upload(src.width, src.height, &src.bgra)
+                .and_then(|bmp| unsafe { self.rt.CreateBitmapBrush(&bmp, None, None).ok() })
+                .map(|brush| (src.clone(), brush));
+        }
+        let Some((_, brush)) = slot.as_ref() else {
+            return;
+        };
+        let (w, h) = (src.width as f32, src.height as f32);
+        // Keep the sun circular. A little extra sky at the top separates
+        // controls from the horizon. Clamped pixels are under the dark shade.
+        let sky = if dashboard { (r.3 * 0.26).min(35.) } else { 0. };
+        let scale = (r.2 / w).max((r.3 - sky) / h);
+        let dy = r.3 - h * scale;
+        let y = if scenic {
+            dy.min(0.) * 0.36 + dy.max(0.)
+        } else {
+            dy * 0.5
+        };
+        let transform = windows_numerics::Matrix3x2 {
+            M11: scale,
+            M22: scale,
+            M31: r.0 + (r.2 - w * scale) * 0.5,
+            M32: r.1 + y,
+            ..Default::default()
+        };
+        let path = outline.and_then(|points| self.path(points, true).ok());
+        let surface = D2D1_ROUNDED_RECT {
+            rect: r.native(),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            let paint = |material: &ID2D1Brush| {
+                material.SetOpacity(self.alpha);
+                if let Some(path) = &path {
+                    self.rt.FillGeometry(path, material, None);
+                } else {
+                    self.rt.FillRoundedRectangle(&surface, material);
+                }
+            };
+            brush.SetTransform(&transform);
+            paint(brush);
+            if dashboard {
+                let mut shade = self.sky_shade.borrow_mut();
+                let top = windows_numerics::Vector2 { X: r.0, Y: r.1 };
+                let end = windows_numerics::Vector2 {
+                    X: r.0,
+                    Y: r.1 + 76_f32.min(r.3 * 0.6),
+                };
+                if shade.is_none() {
+                    let stop = |position, a| D2D1_GRADIENT_STOP {
+                        position,
+                        color: D2D1_COLOR_F {
+                            r: 0.034,
+                            g: 0.037,
+                            b: 0.058,
+                            a,
+                        },
+                    };
+                    let Ok(stops) = self.rt.CreateGradientStopCollection(
+                        &[
+                            stop(0., 0.985),
+                            stop(0.35, 0.905),
+                            stop(0.6, 0.59),
+                            stop(0.82, 0.139),
+                            stop(1., 0.028),
+                        ],
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    ) else {
+                        return;
+                    };
+                    let Ok(material) = self.rt.CreateLinearGradientBrush(
+                        &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                            startPoint: top,
+                            endPoint: end,
+                        },
+                        None,
+                        &stops,
+                    ) else {
+                        return;
+                    };
+                    *shade = Some(material);
+                }
+                if let Some(material) = shade.as_ref() {
+                    material.SetStartPoint(top);
+                    material.SetEndPoint(end);
+                    paint(material);
+                }
+            }
         }
     }
+
+    /// Свет от обложки, ограниченный геометрией корпуса.
+    pub fn wash(
+        &self,
+        r: Rect,
+        radius: f32,
+        rgb: u32,
+        opacity: f32,
+        outline: Option<&[(f32, f32)]>,
+    ) {
+        if opacity <= 0.001 {
+            return;
+        }
+        let mut slot = self.light_wash.borrow_mut();
+        let center = windows_numerics::Vector2 {
+            X: r.0 + r.2 * 0.11,
+            Y: r.1 + r.3 * 0.91,
+        };
+        unsafe {
+            if !slot.as_ref().is_some_and(|(color, _)| *color == rgb) {
+                let [_, red, green, blue] = rgb.to_be_bytes();
+                let stop = |position, a| D2D1_GRADIENT_STOP {
+                    position,
+                    color: D2D1_COLOR_F {
+                        r: red as f32 / 255.,
+                        g: green as f32 / 255.,
+                        b: blue as f32 / 255.,
+                        a,
+                    },
+                };
+                let Ok(stops) = self.rt.CreateGradientStopCollection(
+                    &[stop(0., 1.), stop(0.5, 0.42), stop(1., 0.)],
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                ) else {
+                    return;
+                };
+                let Ok(brush) = self.rt.CreateRadialGradientBrush(
+                    &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        center,
+                        radiusX: 1.,
+                        radiusY: 1.,
+                        ..Default::default()
+                    },
+                    None,
+                    &stops,
+                ) else {
+                    return;
+                };
+                *slot = Some((rgb, brush));
+            }
+            if let Some((_, brush)) = slot.as_ref() {
+                brush.SetCenter(center);
+                brush.SetRadiusX(r.2 * 0.74);
+                brush.SetRadiusY(r.3 * 1.25);
+                brush.SetOpacity(opacity * self.alpha);
+                if let Some(points) = outline {
+                    if let Ok(path) = self.path(points, true) {
+                        self.rt.FillGeometry(&path, brush, None);
+                    }
+                    return;
+                }
+                self.rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: r.native(),
+                        radiusX: radius,
+                        radiusY: radius,
+                    },
+                    brush,
+                );
+            }
+        }
+    }
+
     pub fn bitmap(&self, r: Rect, w: u32, h: u32, bgra: &[u8]) {
         if let Some(bitmap) = self.upload(w, h, bgra) {
             self.draw_bitmap(r, &bitmap)
@@ -420,28 +787,33 @@ impl Canvas {
     pub fn notch(&self, points: &[(f32, f32)], color: u32, edge: u32) {
         self.polygon(points, color, Some(edge));
     }
-    fn polygon(&self, points: &[(f32, f32)], color: u32, edge: Option<u32>) {
+    fn path(&self, points: &[(f32, f32)], closed: bool) -> Result<ID2D1PathGeometry> {
+        if points.len() < 3 {
+            return Err(Error::from(windows::Win32::Foundation::E_INVALIDARG));
+        }
         unsafe {
-            if points.len() < 3 {
-                return;
-            }
-            let Ok(factory) = self.rt.GetFactory() else {
-                return;
-            };
-            let Ok(path) = factory.CreatePathGeometry() else {
-                return;
-            };
-            let Ok(sink) = path.Open() else { return };
+            let path = self.rt.GetFactory()?.CreatePathGeometry()?;
+            let sink = path.Open()?;
             let at = |p: (f32, f32)| windows_numerics::Vector2 { X: p.0, Y: p.1 };
             sink.BeginFigure(at(points[0]), D2D1_FIGURE_BEGIN_FILLED);
             for p in &points[1..] {
                 sink.AddLine(at(*p));
             }
-            // Заливка автоматически замыкается. У чёлки верхняя грань остаётся без обводки.
-            sink.EndFigure(if edge.is_some() { D2D1_FIGURE_END_OPEN } else { D2D1_FIGURE_END_CLOSED });
-            if sink.Close().is_err() {
-                return;
-            }
+            sink.EndFigure(if closed {
+                D2D1_FIGURE_END_CLOSED
+            } else {
+                D2D1_FIGURE_END_OPEN
+            });
+            sink.Close()?;
+            Ok(path)
+        }
+    }
+    fn polygon(&self, points: &[(f32, f32)], color: u32, edge: Option<u32>) {
+        // Заливка автоматически замыкается. Грань вдоль экрана оставляем без обводки.
+        let Ok(path) = self.path(points, edge.is_none()) else {
+            return;
+        };
+        unsafe {
             self.color(color);
             self.rt.FillGeometry(&path, &self.brush, None);
             if let Some(edge) = edge {
@@ -475,7 +847,7 @@ impl Canvas {
             let Ok(f) = self.factory.CreateTextFormat(
                 &HSTRING::from(family),
                 if family == "Rubik" {
-                    self.fonts.as_ref()
+                    self.fonts.as_ref().map(|f| &f.collection)
                 } else {
                     None
                 },

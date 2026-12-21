@@ -19,7 +19,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, Ordering},
         Arc, Mutex,
     },
     time::Instant,
@@ -178,6 +178,7 @@ struct State {
     timer: Mutex<Option<(Instant, u64)>>,
     index: command::Index,
     command: AtomicIsize,
+    light: AtomicBool,
     editors: Mutex<HashMap<String, isize>>,
 }
 #[derive(Clone)]
@@ -208,9 +209,23 @@ impl Tools {
             timer: Mutex::new(None),
             index: Default::default(),
             command: AtomicIsize::new(0),
+            light: AtomicBool::new(false),
             editors: Mutex::new(HashMap::new()),
         }))
     }
+    /// The main window resolves System/Light/Dark. Each editor applies the
+    /// resolved theme on its own UI thread, including already open notes.
+    pub fn set_light(&self, light: bool) {
+        if self.0.light.swap(light, Ordering::AcqRel) == light {
+            return;
+        }
+        let handles: Vec<_> = self.0.editors.lock().unwrap().values().copied().collect();
+        let command = self.0.command.load(Ordering::Acquire);
+        for hwnd in handles.into_iter().chain([command]).filter(|&h| h > 0) {
+            windows_ui::refresh_theme(hwnd);
+        }
+    }
+
     fn emit(&self, e: Event) {
         (self.0.emit)(e)
     }

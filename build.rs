@@ -4,6 +4,8 @@ fn main() {
         .set_icon("src/DynamicIsland.App/Resources/AppIcon.ico")
         .set("CompanyName", "FSDITM")
         .set("ProductName", "DynamicIsland")
+        .set("FileDescription", "DynamicIsland")
+        .set("OriginalFilename", "DynamicIsland.exe")
         .set("ProductVersion", env!("CARGO_PKG_VERSION"))
         .compile()
         .expect("Не удалось собрать ресурсы приложения");

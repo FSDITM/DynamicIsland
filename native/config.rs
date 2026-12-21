@@ -37,7 +37,7 @@ pub fn range(k: &str) -> Option<(f32, f32, f32)> {
         "restWidth" => (120., 700., 5.),
         "restHeight" => (16., 120., 1.),
         "expandedWidth" => (260., 900., 5.),
-        "expandedHeight" => (80., 400., 2.),
+        "expandedHeight" => (124., 400., 2.),
         "cornerRadius" => (0., 60., 1.),
         "topOffset" => (0., 80., 1.),
         "opacity" => (0.2, 1., 0.05),
@@ -95,6 +95,17 @@ pub fn path() -> io::Result<PathBuf> {
             .join("DynamicIsland/settings.json"),
     )
 }
+fn portable_path() -> io::Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name("DynamicIsland.settings.json"))
+}
+pub fn active_path() -> io::Result<PathBuf> {
+    let portable = portable_path()?;
+    if portable.is_file() {
+        Ok(portable)
+    } else {
+        path()
+    }
+}
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub fn startup(on: bool) -> io::Result<()> {
     let key =
@@ -112,7 +123,7 @@ pub fn startup(on: bool) -> io::Result<()> {
     }
 }
 pub fn load() -> Result<Value, String> {
-    let file = path().map_err(|e| e.to_string())?;
+    let file = active_path().map_err(|e| e.to_string())?;
     let mut value = match fs::read_to_string(&file) {
         Ok(data) => match serde_json::from_str(data.trim_start_matches('\u{feff}'))
             .map_err(|e| e.to_string())
@@ -135,7 +146,7 @@ pub fn load() -> Result<Value, String> {
     Ok(value)
 }
 pub fn save(v: &Value) -> io::Result<()> {
-    save_to(&path()?, v)
+    save_to(&active_path()?, v)
 }
 fn save_to(file: &std::path::Path, v: &Value) -> io::Result<()> {
     fs::create_dir_all(file.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
