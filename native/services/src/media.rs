@@ -239,15 +239,20 @@ pub(super) fn run(h: Hub, rx: Rx, tx: Tx, lyrics: Tx) {
                                 let st = h.state.lock().unwrap();
                                 (st.start, st.duration)
                             };
-                            let action = match name {
-                                "next" => s.TrySkipNextAsync(),
-                                "prev" => s.TrySkipPreviousAsync(),
-                                "seek" => s.TryChangePlaybackPositionAsync(start.saturating_add(
-                                    (v.clamp(0., 1.) as f64 * dur as f64 * 1e7) as i64,
-                                )),
-                                _ => s.TryTogglePlayPauseAsync(),
+                            // Starting a transport command is enough. Waiting for
+                            // the WinRT operation here stalls this worker while a
+                            // player changes tracks, so the subsequent media event
+                            // cannot refresh the island promptly.
+                            let _ = match name {
+                                "next" => s.TrySkipNextAsync().map(|_| ()),
+                                "prev" => s.TrySkipPreviousAsync().map(|_| ()),
+                                "seek" => s
+                                    .TryChangePlaybackPositionAsync(start.saturating_add(
+                                        (v.clamp(0., 1.) as f64 * dur as f64 * 1e7) as i64,
+                                    ))
+                                    .map(|_| ()),
+                                _ => s.TryTogglePlayPauseAsync().map(|_| ()),
                             };
-                            let _ = action.and_then(|a| a.join());
                         }
                     }
                     _ => (),
