@@ -2,14 +2,14 @@
   <img src="docs/app-icon.png" width="132" alt="DynamicIsland">
   <h1>DynamicIsland</h1>
   <p><strong>Живой слой Windows для музыки, заметок и ежедневных инструментов.</strong></p>
-  <p>Остров, чёлка и капсула раскрываются поверх работы, когда нужны, и спокойно исчезают в остальное время.</p>
+  <p>Капсула и чёлка раскрываются поверх работы, когда нужны, и спокойно исчезают в остальное время.</p>
   <p>
     <a href="https://github.com/FSDITM/DynamicIsland/releases/latest"><img src="https://img.shields.io/github/v/release/FSDITM/DynamicIsland?style=flat-square&logo=github&label=release" alt="Latest release"></a>
     <a href="https://github.com/FSDITM/DynamicIsland/releases/latest"><img src="https://img.shields.io/github/downloads/FSDITM/DynamicIsland/total?style=flat-square&logo=windows&label=downloads" alt="Downloads"></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/FSDITM/DynamicIsland?style=flat-square&label=MIT" alt="MIT license"></a>
     <a href="https://github.com/FSDITM/DynamicIsland/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/FSDITM/DynamicIsland/release.yml?style=flat-square&logo=github-actions&label=build" alt="Build status"></a>
   </p>
-  <p><a href="https://github.com/FSDITM/DynamicIsland/releases/latest"><strong>Скачать 3.0.0</strong></a> · <a href="#три-формы">Три формы</a> · <a href="#галерея">Галерея</a> · <a href="#сборка">Сборка</a></p>
+  <p><a href="https://github.com/FSDITM/DynamicIsland/releases/latest"><strong>Скачать 3.0.0</strong></a> · <a href="#две-формы">Две формы</a> · <a href="#галерея">Галерея</a> · <a href="#сборка">Сборка</a></p>
 </div>
 
 <p align="center">
@@ -20,13 +20,15 @@
 
 DynamicIsland — нативный оверлей для Windows на Rust, Direct3D 12 и DirectComposition. Он живёт у края экрана, показывает нужное состояние одним взглядом и не превращается в ещё одно большое окно.
 
-## Три формы
+## Две формы
 
-| Остров | Чёлка | Капсула |
+| Капсула | Чёлка |
 | --- | --- | --- |
-| Полноценная панель с часами, погодой, музыкой и вкладками. | Тонкая полоска для спокойного режима и фоновых статусов. | Компактная форма для плеера и быстрых действий во время работы. |
+| Отделена от края экрана. Подходит для постоянного компактного плеера и быстрых действий. | Примыкает к верхнему или нижнему краю и превращается в аккуратный динамический вырез. |
 
 Форму можно менять из трея или сочетанием `Ctrl+Alt+L`. Положение сверху или снизу, ширина, высота, скругление, тень, прозрачность и тема настраиваются отдельно. В режиме «Авто» остров сам подстраивается под частоту выбранного монитора.
+
+**«Полоска» и «Скрыть» — это режимы сворачивания, а не отдельные формы.** Их можно включить для выбранных приложений, когда остров перекрывает рабочую область. «Полоска» оставляет тонкий индикатор, «Скрыть» убирает остров полностью.
 
 <p align="center">
   <img src="docs/banner.png" width="48%" alt="Плеер в раскрытом острове">
